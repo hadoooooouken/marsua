@@ -16,8 +16,8 @@
     <th align="center">Android (через міст ПК)</th>
   </tr>
   <tr>
-    <td align="center" valign="middle"><img src="screenshots/desktop.png" alt="marsua desktop" width="600" /></td>
-    <td align="center" valign="middle"><img src="screenshots/android.jpg" alt="marsua android" width="240" /></td>
+    <td align="center" valign="middle"><img src="screenshots/desktop-ua.png" alt="marsua desktop" width="600" /></td>
+    <td align="center" valign="middle"><img src="screenshots/android-ua.jpg" alt="marsua android" width="240" /></td>
   </tr>
 </table>
 
