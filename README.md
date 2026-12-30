@@ -6,7 +6,7 @@ Local-first monitor for **Marstek VenusE 3.0** with matching **Windows desktop**
 
 > **Disclaimer:** `marsua` is **not** a full replacement for the official Marstek mobile app. It is a lightweight, more convenient local monitor for everyday telemetry, quick mode switching, charts, and outage tracking. Initial station setup, firmware updates, Wi-Fi configuration, and safety-sensitive settings (such as UPS Charge Power) should still be done in the official Marstek app.
 
-It talks directly to the station over local UDP using an ephemeral client socket (never binds port `30000`), with no cloud required. An optional HTTP bridge built into the desktop app lets the Android app share live telemetry and 48-hour history with zero extra UDP load on the station — and automatically falls back to direct UDP when the PC is offline or unreachable.
+It talks directly to the station over local UDP using a dynamic client port (never binds port `30000`), with no cloud required. An optional HTTP bridge built into the desktop app lets the Android app share live telemetry and 48-hour history with zero extra UDP load on the station — and automatically falls back to direct UDP when the PC is offline or unreachable.
 
 ## Screenshots
 
