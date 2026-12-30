@@ -1,5 +1,7 @@
 <h1><img src="desktop/assets/logo.png" alt="marsua" width="36" height="36" align="absmiddle" />&nbsp; marsua</h1>
 
+**English** · [Українська](README.uk.md)
+
 Local-first monitor for **Marstek VenusE 3.0** with matching **Windows desktop** and **Android** apps.
 
 > **Disclaimer:** `marsua` is **not** a full replacement for the official Marstek mobile app. It is a lightweight, more convenient local monitor for everyday telemetry, quick mode switching, charts, and outage tracking. Initial station setup, firmware updates, Wi-Fi configuration, and safety-sensitive settings (such as UPS Charge Power) should still be done in the official Marstek app.
