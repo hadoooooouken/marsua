@@ -38,6 +38,15 @@ marsua/
 
 ---
 
+## Prerequisites
+
+1. In the official **Marstek mobile app**, open your station settings and enable **Open API / Local API** (UDP port **`30000`**).
+   *(If the option is missing, update the station firmware first.)*
+2. Make sure the PC / phone running `marsua` is on the **same local network (LAN)** as the station.
+3. *(Recommended)* Assign a **static IP / DHCP reservation** to the station in your router so its address doesn't change.
+
+---
+
 ## Syncing Desktop + Android (HTTP Bridge)
 
 Using both apps together through the desktop HTTP bridge keeps **one single UDP poller** talking to the station, while both screens stay synchronized with the same live state and 48-hour history.
