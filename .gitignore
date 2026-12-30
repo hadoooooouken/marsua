@@ -1,0 +1,31 @@
+# Rust / desktop
+desktop/target/
+*.exe
+*.pdb
+
+# Android / Gradle
+android/.gradle/
+android/build/
+android/app/build/
+android/captures/
+android/.cxx/
+android/.externalNativeBuild/
+android/release/
+android/local.properties
+android/key.txt
+*.jks
+*.keystore
+*.apk
+*.aab
+*.iml
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Generated source bundles / local runtime data
+*_sources.md
+history.jsonl
+config.json
