@@ -1,7 +1,7 @@
 use crate::api::{ModeFeedback, SharedState, WorkerCommand};
 use crate::history::HistorySample;
-use chrono::Local;
-use serde::Serialize;
+use chrono::{DateTime, Local};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -14,6 +14,7 @@ use std::time::Duration;
 
 const MAX_HEADER_BYTES: usize = 8 * 1024;
 const MAX_BODY_BYTES: usize = 8 * 1024;
+const MAX_HISTORY_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ACTIVE_CONNS: usize = 4;
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const ACCEPT_POLL_SLEEP: Duration = Duration::from_millis(50);
@@ -136,6 +137,7 @@ struct HttpRequest {
 
 enum ReadReqError {
     Empty,
+    Unauthorized,
     BadRequest(&'static str),
     PayloadTooLarge,
 }
@@ -159,7 +161,10 @@ fn parse_query(qs: &str) -> HashMap<String, String> {
     map
 }
 
-fn read_http_request<R: Read>(reader: &mut R) -> Result<HttpRequest, ReadReqError> {
+fn read_http_request<R: Read>(
+    reader: &mut R,
+    expected_token: &str,
+) -> Result<HttpRequest, ReadReqError> {
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 1024];
 
@@ -219,12 +224,21 @@ fn read_http_request<R: Read>(reader: &mut R) -> Result<HttpRequest, ReadReqErro
         }
     }
 
+    if !check_auth_headers(&headers, expected_token) {
+        return Err(ReadReqError::Unauthorized);
+    }
+
+    let max_body = if method == "POST" && path == "/history" {
+        MAX_HISTORY_BODY_BYTES
+    } else {
+        MAX_BODY_BYTES
+    };
     let content_len = match headers.get("content-length") {
         Some(v) => {
             let parsed = v
                 .parse::<usize>()
                 .map_err(|_| ReadReqError::BadRequest("invalid content-length"))?;
-            if parsed > MAX_BODY_BYTES {
+            if parsed > max_body {
                 return Err(ReadReqError::PayloadTooLarge);
             }
             parsed
@@ -270,15 +284,19 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
     diff == 0 && ab.len() == bb.len()
 }
 
-fn check_auth(req: &HttpRequest, expected_token: &str) -> bool {
+fn check_auth_headers(headers: &HashMap<String, String>, expected_token: &str) -> bool {
     let expected = expected_token.trim();
     if expected.is_empty() {
         return true;
     }
-    let Some(provided) = req.headers.get("x-marsua-token") else {
+    let Some(provided) = headers.get("x-marsua-token") else {
         return false;
     };
     constant_time_eq(provided.trim(), expected)
+}
+
+fn check_auth(req: &HttpRequest, expected_token: &str) -> bool {
+    check_auth_headers(&req.headers, expected_token)
 }
 
 fn write_raw_json_response(stream: &mut impl Write, status: u16, reason: &str, payload: &[u8]) {
@@ -316,6 +334,67 @@ struct WireSample<'a> {
 struct WireHistoryResponse<'a> {
     server_ts_millis: i64,
     samples: Vec<WireSample<'a>>,
+}
+
+#[derive(Deserialize)]
+struct WireHistorySampleInput {
+    ts_millis: i64,
+    #[serde(default)]
+    soc: Option<f64>,
+    #[serde(default)]
+    capacity_wh: Option<f64>,
+    #[serde(default)]
+    temp_c: Option<f64>,
+    #[serde(default)]
+    offgrid_w: Option<f64>,
+    #[serde(default)]
+    ongrid_w: Option<f64>,
+    #[serde(default)]
+    pv_w: Option<f64>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    soh: Option<f64>,
+    #[serde(default)]
+    backup_output_energy: Option<f64>,
+    #[serde(default)]
+    bat_total_output_energy: Option<f64>,
+    #[serde(default)]
+    bypass: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct WireHistoryUpload {
+    samples: Vec<WireHistorySampleInput>,
+}
+
+fn finite_opt(v: Option<f64>) -> Option<f64> {
+    v.filter(|x| x.is_finite())
+}
+
+fn parse_history_upload(body: &[u8]) -> Result<Vec<HistorySample>, &'static str> {
+    let upload: WireHistoryUpload = serde_json::from_slice(body).map_err(|_| "invalid json")?;
+    let mut out = Vec::with_capacity(upload.samples.len());
+    for item in upload.samples {
+        let Some(utc) = DateTime::from_timestamp_millis(item.ts_millis) else {
+            continue;
+        };
+        out.push(HistorySample {
+            ts: utc.with_timezone(&Local),
+            soc: finite_opt(item.soc),
+            capacity_wh: finite_opt(item.capacity_wh),
+            temp_c: finite_opt(item.temp_c),
+            offgrid_w: finite_opt(item.offgrid_w),
+            ongrid_w: finite_opt(item.ongrid_w),
+            pv_w: finite_opt(item.pv_w),
+            mode: item.mode.filter(|m| !m.is_empty()),
+            soh: finite_opt(item.soh),
+            backup_output_energy: finite_opt(item.backup_output_energy),
+            bat_total_output_energy: finite_opt(item.bat_total_output_energy),
+            bypass: item.bypass,
+        });
+    }
+    Ok(out)
 }
 
 fn serialize_feedback(fb: &ModeFeedback) -> Value {
@@ -549,6 +628,47 @@ fn handle_request(
                 ),
             }
         }
+        ("POST", "/history") => match parse_history_upload(&req.body) {
+            Ok(incoming) => {
+                let now = Local::now();
+                let added = match shared.lock() {
+                    Ok(mut s) => {
+                        let count = s.history.merge_samples(incoming, now);
+                        if count > 0 {
+                            s.snapshot_seq = s.snapshot_seq.wrapping_add(1);
+                            s.push_log(format!(
+                                "[{}] Bridge /history merged +{count} sample(s) from Android",
+                                now.format("%H:%M:%S")
+                            ));
+                        }
+                        count
+                    }
+                    Err(_) => {
+                        return (
+                            500,
+                            "Internal Server Error",
+                            to_bytes(json!({ "error": "lock error" })),
+                        );
+                    }
+                };
+                if added > 0 {
+                    let _ = cmd_tx.send(WorkerCommand::RebuildBypass);
+                    if let Some(c) = ctx {
+                        c.request_repaint();
+                    }
+                }
+                (
+                    200,
+                    "OK",
+                    to_bytes(json!({
+                        "ok": true,
+                        "added": added,
+                        "server_ts_millis": now.timestamp_millis(),
+                    })),
+                )
+            }
+            Err(msg) => (400, "Bad Request", to_bytes(json!({ "error": msg }))),
+        },
         ("POST", "/refresh") => {
             let _ = cmd_tx.send(WorkerCommand::RefreshNow);
             (202, "Accepted", to_bytes(json!({ "ok": true })))
@@ -582,9 +702,18 @@ fn handle_connection(
     cmd_tx: &Sender<WorkerCommand>,
     ctx: Option<&eframe::egui::Context>,
 ) {
-    let req = match read_http_request(stream) {
+    let req = match read_http_request(stream, token) {
         Ok(r) => r,
         Err(ReadReqError::Empty) => return,
+        Err(ReadReqError::Unauthorized) => {
+            write_json_response(
+                stream,
+                401,
+                "Unauthorized",
+                &json!({ "error": "unauthorized" }),
+            );
+            return;
+        }
         Err(ReadReqError::PayloadTooLarge) => {
             write_json_response(
                 stream,
@@ -683,15 +812,20 @@ mod tests {
             pos: 0,
             chunk: 5,
         };
-        let req = read_http_request(&mut reader).ok().unwrap();
+        let req = read_http_request(&mut reader, "secret").ok().unwrap();
         assert_eq!(req.method, "POST");
         assert_eq!(req.path, "/mode");
         assert_eq!(req.headers.get("x-marsua-token").map(String::as_str), Some("secret"));
         assert_eq!(req.body, b"{\"mode\":\"UPS\"}");
 
         let too_big = b"POST /mode HTTP/1.1\r\nContent-Length: 99999\r\n\r\n";
-        let err = read_http_request(&mut Cursor::new(too_big));
+        let err = read_http_request(&mut Cursor::new(too_big), "");
         assert!(matches!(err, Err(ReadReqError::PayloadTooLarge)));
+
+        // Unauthorized large POST /history is rejected before reading/allocating the body.
+        let unauth_big = b"POST /history HTTP/1.1\r\nContent-Length: 2000000\r\n\r\n";
+        let err = read_http_request(&mut Cursor::new(unauth_big), "secret");
+        assert!(matches!(err, Err(ReadReqError::Unauthorized)));
     }
 
     #[test]
@@ -699,15 +833,15 @@ mod tests {
         let shared = make_shared();
         let (tx, _rx) = mpsc::channel();
         let raw_no_tok = b"GET /state HTTP/1.1\r\nHost: pc\r\n\r\n";
-        let req_no_tok = read_http_request(&mut Cursor::new(raw_no_tok)).ok().unwrap();
+        let req_no_tok = read_http_request(&mut Cursor::new(raw_no_tok), "").ok().unwrap();
         assert_eq!(handle_request(&req_no_tok, "abc", &shared, &tx, None).0, 401);
 
         let raw_bad_tok = b"GET /state HTTP/1.1\r\nX-Marsua-Token: wrong\r\n\r\n";
-        let req_bad_tok = read_http_request(&mut Cursor::new(raw_bad_tok)).ok().unwrap();
+        let req_bad_tok = read_http_request(&mut Cursor::new(raw_bad_tok), "").ok().unwrap();
         assert_eq!(handle_request(&req_bad_tok, "abc", &shared, &tx, None).0, 401);
 
         let raw_ok_tok = b"GET /state HTTP/1.1\r\nX-Marsua-Token: abc\r\n\r\n";
-        let req_ok_tok = read_http_request(&mut Cursor::new(raw_ok_tok)).ok().unwrap();
+        let req_ok_tok = read_http_request(&mut Cursor::new(raw_ok_tok), "abc").ok().unwrap();
         let (code, _, bytes) = handle_request(&req_ok_tok, "abc", &shared, &tx, None);
         let body: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(code, 200);
@@ -728,13 +862,13 @@ mod tests {
         };
 
         let raw_all = b"GET /history HTTP/1.1\r\n\r\n";
-        let req_all = read_http_request(&mut Cursor::new(raw_all)).ok().unwrap();
+        let req_all = read_http_request(&mut Cursor::new(raw_all), "").ok().unwrap();
         let (_, _, all_bytes) = handle_request(&req_all, "", &shared, &tx, None);
         let all_body: Value = serde_json::from_slice(&all_bytes).unwrap();
         assert_eq!(all_body["samples"].as_array().unwrap().len(), 2);
 
         let raw_delta = format!("GET /history?since={ts0} HTTP/1.1\r\n\r\n");
-        let req_delta = read_http_request(&mut Cursor::new(raw_delta.as_bytes())).ok().unwrap();
+        let req_delta = read_http_request(&mut Cursor::new(raw_delta.as_bytes()), "").ok().unwrap();
         let (_, _, delta_bytes) = handle_request(&req_delta, "", &shared, &tx, None);
         let delta_body: Value = serde_json::from_slice(&delta_bytes).unwrap();
         let arr = delta_body["samples"].as_array().unwrap();
@@ -742,7 +876,7 @@ mod tests {
         assert_eq!(arr[0]["ts_millis"].as_i64(), Some(ts1));
 
         let raw_empty = format!("GET /history?since={ts1} HTTP/1.1\r\n\r\n");
-        let req_empty = read_http_request(&mut Cursor::new(raw_empty.as_bytes())).ok().unwrap();
+        let req_empty = read_http_request(&mut Cursor::new(raw_empty.as_bytes()), "").ok().unwrap();
         let (_, _, empty_bytes) = handle_request(&req_empty, "", &shared, &tx, None);
         let empty_body: Value = serde_json::from_slice(&empty_bytes).unwrap();
         assert!(empty_body["samples"].as_array().unwrap().is_empty());
@@ -768,7 +902,7 @@ mod tests {
             body.len(),
             std::str::from_utf8(body).unwrap()
         );
-        let req = read_http_request(&mut Cursor::new(raw.as_bytes())).ok().unwrap();
+        let req = read_http_request(&mut Cursor::new(raw.as_bytes()), "").ok().unwrap();
         let (code, _, _) = handle_request(&req, "", &shared, &tx, None);
         assert_eq!(code, 202);
         assert!(matches!(
@@ -781,8 +915,50 @@ mod tests {
         ));
 
         let raw_ref = b"POST /refresh HTTP/1.1\r\n\r\n";
-        let req_ref = read_http_request(&mut Cursor::new(raw_ref)).ok().unwrap();
+        let req_ref = read_http_request(&mut Cursor::new(raw_ref), "").ok().unwrap();
         assert_eq!(handle_request(&req_ref, "", &shared, &tx, None).0, 202);
         assert!(matches!(rx.try_recv(), Ok(WorkerCommand::RefreshNow)));
+    }
+
+    #[test]
+    fn post_history_merges_missing_samples_and_rebuilds_bypass() {
+        let shared = make_shared();
+        let (tx, rx) = mpsc::channel();
+        let (ts0, seq_before) = {
+            let s = shared.lock().unwrap();
+            (s.history.samples[0].ts.timestamp_millis(), s.snapshot_seq)
+        };
+        let gap_ts = ts0 + 60_000;
+        let payload = json!({
+            "samples": [
+                { "ts_millis": ts0, "soc": 99.0 },
+                {
+                    "ts_millis": gap_ts,
+                    "soc": 98.0,
+                    "capacity_wh": 4950.0,
+                    "ongrid_w": -300.0,
+                    "offgrid_w": 120.0,
+                    "bypass": false
+                }
+            ]
+        })
+        .to_string();
+        let raw = format!(
+            "POST /history HTTP/1.1\r\nContent-Length: {}\r\n\r\n{}",
+            payload.len(),
+            payload
+        );
+        let req = read_http_request(&mut Cursor::new(raw.as_bytes()), "").ok().unwrap();
+        let (code, _, bytes) = handle_request(&req, "", &shared, &tx, None);
+        assert_eq!(code, 200);
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["added"].as_u64(), Some(1));
+        assert!(matches!(rx.try_recv(), Ok(WorkerCommand::RebuildBypass)));
+
+        let s = shared.lock().unwrap();
+        assert_eq!(s.snapshot_seq, seq_before.wrapping_add(1));
+        assert_eq!(s.history.samples.len(), 3);
+        assert_eq!(s.history.samples[1].ts.timestamp_millis(), gap_ts);
+        assert_eq!(s.history.samples[1].ongrid_w, Some(-300.0));
     }
 }

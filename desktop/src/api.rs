@@ -431,6 +431,7 @@ impl Snapshot {
 pub enum WorkerCommand {
     RefreshNow,
     ClearHistory,
+    RebuildBypass,
     UpdateConfig(AppConfig),
     SetMode {
         mode: String,
@@ -672,6 +673,11 @@ pub fn spawn_poller(
                 }
                 Ok(WorkerCommand::ClearHistory) => {
                     cache.bypass.reset();
+                }
+                Ok(WorkerCommand::RebuildBypass) => {
+                    if let Ok(s) = shared_worker.lock() {
+                        cache.bypass = BypassTracker::from_history(&s.history.samples);
+                    }
                 }
                 Ok(WorkerCommand::UpdateConfig(new_cfg)) => {
                     let endpoint_changed = new_cfg.ip != cfg.ip || new_cfg.port != cfg.port;

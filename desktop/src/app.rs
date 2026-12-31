@@ -1664,6 +1664,12 @@ impl MarsuaApp {
                     .size(11.5)
                     .color(TEXT_MUTED),
             );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!("marsua v{}", env!("CARGO_PKG_VERSION")))
+                    .size(11.0)
+                    .color(TEXT_MUTED),
+            );
         });
 
         if let Some(new_lang) = chosen_lang {

@@ -1,10 +1,19 @@
 package ua.marsua.app.ui
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -22,14 +31,17 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import ua.marsua.app.BuildConfig
 import ua.marsua.app.data.AppConfig
 import ua.marsua.app.data.Language
 import ua.marsua.app.data.MAX_DOD_MIN_PCT
@@ -54,6 +66,24 @@ data class SettingsDraft(
     val bridgePortText: String,
     val bridgeToken: String,
 ) {
+    fun toConfig(base: AppConfig): AppConfig = base.copy(
+        ip = ip.trim().ifEmpty { "192.168.1.100" },
+        port = (portText.toIntOrNull() ?: base.port).coerceIn(1, 65535),
+        pollIntervalSecs = intervalSec.roundToLong().coerceIn(5L, 120L),
+        timeoutMs = ((timeoutMs / 100f).roundToLong() * 100L).coerceIn(500L, 10000L),
+        dodMinPct = sanitizeDodMin((dodMinText.toIntOrNull() ?: base.dodMinPct).coerceIn(0, MAX_DOD_MIN_PCT)),
+        showUsableSoc = showUsableSoc,
+        pollEmMeter = pollEmMeter,
+        backgroundMonitor = backgroundMonitor,
+        persistHistory = persistHistory,
+        bridgeEnabled = bridgeEnabled,
+        bridgeHost = normalizeBridgeHost(bridgeHost),
+        bridgePort = (bridgePortText.toIntOrNull() ?: base.bridgePort).coerceIn(1024, 65535),
+        bridgeToken = bridgeToken.trim(),
+    )
+
+    fun isDirty(base: AppConfig): Boolean = toConfig(base) != base
+
     companion object {
         fun fromConfig(config: AppConfig): SettingsDraft = SettingsDraft(
             ip = config.ip,
@@ -87,6 +117,11 @@ fun SettingsScreen(
 ) {
     val lang = config.language
     val s = Strings.tr(lang)
+    val isDirty = draft.isDirty(config)
+    val bottomPadding by animateDpAsState(
+        targetValue = if (isDirty) 88.dp else if (scrollableHeader != null) 8.dp else 12.dp,
+        label = "settingsBottomPadding",
+    )
 
     val fieldColors = OutlinedTextFieldDefaults.colors(
         focusedBorderColor = MarsuaColors.AccentCyan,
@@ -99,14 +134,21 @@ fun SettingsScreen(
         unfocusedLabelColor = MarsuaColors.TextMuted,
     )
 
-    Column(
-        modifier = modifier
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 14.dp, vertical = if (scrollableHeader != null) 8.dp else 12.dp),
-        verticalArrangement = Arrangement.spacedBy(if (scrollableHeader != null) 10.dp else 12.dp),
-    ) {
-        scrollableHeader?.invoke()
-        MarsuaCard {
+    Box(modifier = modifier) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(
+                    start = 14.dp,
+                    end = 14.dp,
+                    top = if (scrollableHeader != null) 8.dp else 12.dp,
+                    bottom = bottomPadding,
+                ),
+            verticalArrangement = Arrangement.spacedBy(if (scrollableHeader != null) 10.dp else 12.dp),
+        ) {
+            scrollableHeader?.invoke()
+            MarsuaCard {
             Text(s.settingsTitle, color = MarsuaColors.TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(12.dp))
 
@@ -264,50 +306,14 @@ fun SettingsScreen(
             }
 
             Spacer(Modifier.height(14.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            OutlinedButton(
+                onClick = onClearHistory,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(44.dp),
+                shape = RoundedCornerShape(10.dp),
             ) {
-                Button(
-                    onClick = {
-                        val updated = config.copy(
-                            ip = draft.ip.trim().ifEmpty { "192.168.1.100" },
-                            port = (draft.portText.toIntOrNull() ?: config.port).coerceIn(1, 65535),
-                            pollIntervalSecs = draft.intervalSec.roundToLong().coerceIn(5L, 120L),
-                            timeoutMs = ((draft.timeoutMs / 100f).roundToLong() * 100L).coerceIn(500L, 10000L),
-                            dodMinPct = sanitizeDodMin((draft.dodMinText.toIntOrNull() ?: config.dodMinPct).coerceIn(0, MAX_DOD_MIN_PCT)),
-                            showUsableSoc = draft.showUsableSoc,
-                            pollEmMeter = draft.pollEmMeter,
-                            backgroundMonitor = draft.backgroundMonitor,
-                            persistHistory = draft.persistHistory,
-                            bridgeEnabled = draft.bridgeEnabled,
-                            bridgeHost = normalizeBridgeHost(draft.bridgeHost),
-                            bridgePort = (draft.bridgePortText.toIntOrNull() ?: config.bridgePort).coerceIn(1024, 65535),
-                            bridgeToken = draft.bridgeToken.trim(),
-                        )
-                        // Sync draft fields immediately with sanitized values (avoids stale 99999 / blank IP).
-                        onDraftChange(SettingsDraft.fromConfig(updated))
-                        onSave(updated)
-                    },
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(44.dp),
-                    shape = RoundedCornerShape(10.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MarsuaColors.AccentEmerald,
-                        contentColor = MarsuaColors.DarkOnAccent,
-                    ),
-                ) {
-                    Text(s.saveAndApply, fontWeight = FontWeight.Bold)
-                }
-
-                OutlinedButton(
-                    onClick = onClearHistory,
-                    modifier = Modifier.height(44.dp),
-                    shape = RoundedCornerShape(10.dp),
-                ) {
-                    Text(s.clearHistory, color = MarsuaColors.TextPrimary)
-                }
+                Text(s.clearHistory, color = MarsuaColors.TextPrimary)
             }
 
             Spacer(Modifier.height(14.dp))
@@ -316,6 +322,50 @@ fun SettingsScreen(
             Text(Strings.configFileLabel(lang, configPath), color = MarsuaColors.TextMuted, fontSize = 11.5.sp)
             Spacer(Modifier.height(4.dp))
             Text(s.settingsNote, color = MarsuaColors.TextMuted, fontSize = 11.5.sp)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "marsua v${BuildConfig.VERSION_NAME}",
+                color = MarsuaColors.TextMuted,
+                fontSize = 11.sp,
+            )
+        }
+        }
+
+        AnimatedVisibility(
+            visible = isDirty,
+            enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
+            exit = slideOutVertically(targetOffsetY = { it }) + fadeOut(),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+        ) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MarsuaColors.BgCardAlt,
+                border = BorderStroke(1.dp, MarsuaColors.BorderSubtle),
+                shadowElevation = 8.dp,
+            ) {
+                Button(
+                    onClick = {
+                        val updated = draft.toConfig(config)
+                        // Sync draft fields immediately with sanitized values (avoids stale 99999 / blank IP).
+                        onDraftChange(SettingsDraft.fromConfig(updated))
+                        onSave(updated)
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(10.dp)
+                        .height(46.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MarsuaColors.AccentEmerald,
+                        contentColor = MarsuaColors.DarkOnAccent,
+                    ),
+                ) {
+                    Text(s.saveAndApply, fontWeight = FontWeight.Bold)
+                }
+            }
         }
     }
 }

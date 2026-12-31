@@ -1,5 +1,6 @@
 package ua.marsua.app.data
 
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.OutputStreamWriter
@@ -23,6 +24,8 @@ data class BridgeStateResponse(
         return ageMs <= maxAgeMs
     }
 }
+
+const val BRIDGE_HISTORY_UPLOAD_BATCH: Int = 1000
 
 class BridgeHttpException(val code: Int, message: String) : Exception(message)
 
@@ -89,6 +92,38 @@ class BridgeClient(
                 throw BridgeHttpException(code, "Bridge /history HTTP $code")
             }
             parseBridgeHistory(JSONObject(text))
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    fun postHistory(
+        host: String,
+        port: Int,
+        token: String,
+        samples: List<HistorySample>,
+    ): Result<Int> = runCatching {
+        if (samples.isEmpty()) return@runCatching 0
+        val payload = encodeBridgeHistory(samples)
+        val bytes = payload.toByteArray(Charsets.UTF_8)
+        val conn = openConnection(
+            "${baseUrl(host, port)}/history",
+            "POST",
+            token,
+            fullHistoryReadTimeoutMs,
+        ).apply {
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            setFixedLengthStreamingMode(bytes.size)
+        }
+        try {
+            conn.outputStream.use { it.write(bytes) }
+            val code = conn.responseCode
+            val text = readBody(conn)
+            if (code !in 200..299) {
+                throw BridgeHttpException(code, "Bridge /history POST HTTP $code: $text")
+            }
+            JSONObject(text).optInt("added", 0)
         } finally {
             conn.disconnect()
         }
@@ -196,6 +231,26 @@ internal fun parseBridgeFeedback(obj: JSONObject): ModeFeedback? = when (obj.opt
         online = obj.optBoolean("online", false),
     )
     else -> null
+}
+
+internal fun encodeBridgeHistory(samples: List<HistorySample>): String {
+    val arr = JSONArray()
+    for (s in samples) {
+        val obj = JSONObject().put("ts_millis", s.tsMillis)
+        s.soc?.takeIf { it.isFinite() }?.let { obj.put("soc", it) }
+        s.capacityWh?.takeIf { it.isFinite() }?.let { obj.put("capacity_wh", it) }
+        s.tempC?.takeIf { it.isFinite() }?.let { obj.put("temp_c", it) }
+        s.offgridW?.takeIf { it.isFinite() }?.let { obj.put("offgrid_w", it) }
+        s.ongridW?.takeIf { it.isFinite() }?.let { obj.put("ongrid_w", it) }
+        s.pvW?.takeIf { it.isFinite() }?.let { obj.put("pv_w", it) }
+        s.mode?.takeIf { it.isNotEmpty() }?.let { obj.put("mode", it) }
+        s.soh?.takeIf { it.isFinite() }?.let { obj.put("soh", it) }
+        s.backupOutputEnergy?.takeIf { it.isFinite() }?.let { obj.put("backup_output_energy", it) }
+        s.batTotalOutputEnergy?.takeIf { it.isFinite() }?.let { obj.put("bat_total_output_energy", it) }
+        s.bypass?.let { obj.put("bypass", it) }
+        arr.put(obj)
+    }
+    return JSONObject().put("samples", arr).toString()
 }
 
 internal fun parseBridgeHistory(obj: JSONObject): List<HistorySample> {

@@ -22,6 +22,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToLong
 
+private const val BRIDGE_HISTORY_PUSH_MAX_RETRIES = 3
+private const val BRIDGE_HISTORY_PUSH_BACKOFF_BASE_MS = 30_000L
+
 data class LogEntry(val seq: Long, val text: String)
 
 enum class DataSource {
@@ -411,6 +414,10 @@ class MarsuaRepository(context: Context) {
         var bridgeLastSnapTsMillis: Long? = null
         var bridgePollIntervalMs = 10_000L
         var bridgeHistorySynced = false
+        var bridgeHistoryPushPending = false
+        var bridgeHistoryPushDisabled = false
+        var bridgeHistoryPushRetries = 0
+        var bridgeHistoryPushNextRetryMonoMs = 0L
         var bridgeLastSyncedTs: Long? = null
         var lastBridgeFeedback: ModeFeedback? = null
         val pendingCmds = ArrayDeque<WorkerCommand>()
@@ -478,6 +485,10 @@ class MarsuaRepository(context: Context) {
                             } else {
                                 bridgeActive = false
                                 bridgeHistorySynced = false
+                                bridgeHistoryPushPending = false
+                                bridgeHistoryPushDisabled = false
+                                bridgeHistoryPushRetries = 0
+                                bridgeHistoryPushNextRetryMonoMs = 0L
                                 bridgeLastSyncedTs = null
                                 lastBridgeFeedback = null
                                 bridgeBackoffUntilMonoMs = SystemClock.elapsedRealtime() + 60_000L
@@ -491,6 +502,9 @@ class MarsuaRepository(context: Context) {
                             cache.bypass.reset()
                         }
                         bridgeHistorySynced = false
+                        bridgeHistoryPushPending = false
+                        bridgeHistoryPushRetries = 0
+                        bridgeHistoryPushNextRetryMonoMs = 0L
                         bridgeLastSyncedTs = null
                     }
 
@@ -509,6 +523,10 @@ class MarsuaRepository(context: Context) {
                         bridgeActive = false
                         bridgeLastSnapTsMillis = null
                         bridgeHistorySynced = false
+                        bridgeHistoryPushPending = false
+                        bridgeHistoryPushDisabled = false
+                        bridgeHistoryPushRetries = 0
+                        bridgeHistoryPushNextRetryMonoMs = 0L
                         bridgeLastSyncedTs = null
                         lastBridgeFeedback = null
                         pushLog(
@@ -558,6 +576,10 @@ class MarsuaRepository(context: Context) {
                             } else {
                                 bridgeActive = false
                                 bridgeHistorySynced = false
+                                bridgeHistoryPushPending = false
+                                bridgeHistoryPushDisabled = false
+                                bridgeHistoryPushRetries = 0
+                                bridgeHistoryPushNextRetryMonoMs = 0L
                                 bridgeLastSyncedTs = null
                                 lastBridgeFeedback = null
                                 bridgeBackoffUntilMonoMs = SystemClock.elapsedRealtime() + 60_000L
@@ -677,8 +699,12 @@ class MarsuaRepository(context: Context) {
                         val snapTsChanged = bridgeState.snapshot.tsMillis != bridgeLastSnapTsMillis
                         bridgeLastSnapTsMillis = bridgeState.snapshot.tsMillis
 
-                        // Pull full 48h history on first bridge connect, then incremental deltas from PC's own clock cursor.
-                        val needFullSync = !bridgeHistorySynced
+                        // Pull full 48h history on first bridge connect (or backed-off push retry), then incremental deltas.
+                        val nowMonoForSync = SystemClock.elapsedRealtime()
+                        val retryPushDue = bridgeHistoryPushPending &&
+                            !bridgeHistoryPushDisabled &&
+                            nowMonoForSync >= bridgeHistoryPushNextRetryMonoMs
+                        val needFullSync = !bridgeHistorySynced || retryPushDue
                         val sinceArg = if (needFullSync) null else bridgeLastSyncedTs
                         val deltaRes = if (needFullSync || snapTsChanged) {
                             bridgeClient.fetchHistory(cfg.bridgeHost, cfg.bridgePort, cfg.bridgeToken, sinceArg)
@@ -686,7 +712,64 @@ class MarsuaRepository(context: Context) {
                             null
                         }
                         val delta = deltaRes?.getOrNull()
+                        var pushedAdded = 0
                         if (delta != null) {
+                            if (needFullSync && !bridgeHistoryPushDisabled) {
+                                val pcTsSet = HashSet<Long>(delta.size)
+                                for (s in delta) pcTsSet.add(s.tsMillis)
+                                val serverNow = bridgeState.serverTsMillis
+                                val cutoffMs = serverNow - 48L * 3600L * 1000L
+                                val maxTsMs = serverNow + 5L * 60L * 1000L
+                                val missingOnPc = historyStore.snapshot().filter {
+                                    it.tsMillis >= cutoffMs && it.tsMillis <= maxTsMs && !pcTsSet.contains(it.tsMillis)
+                                }
+                                if (missingOnPc.isNotEmpty()) {
+                                    var pushError: Throwable? = null
+                                    for (chunk in missingOnPc.chunked(BRIDGE_HISTORY_UPLOAD_BATCH)) {
+                                        val pushRes = bridgeClient.postHistory(
+                                            cfg.bridgeHost,
+                                            cfg.bridgePort,
+                                            cfg.bridgeToken,
+                                            chunk,
+                                        )
+                                        if (pushRes.isSuccess) {
+                                            pushedAdded += pushRes.getOrDefault(0)
+                                        } else {
+                                            pushError = pushRes.exceptionOrNull()
+                                            break
+                                        }
+                                    }
+                                    if (pushError == null) {
+                                        bridgeHistoryPushPending = false
+                                        bridgeHistoryPushRetries = 0
+                                        bridgeHistoryPushNextRetryMonoMs = 0L
+                                    } else if (pushError is BridgeHttpException && pushError.code in setOf(404, 405)) {
+                                        bridgeHistoryPushDisabled = true
+                                        bridgeHistoryPushPending = false
+                                        pushLog("PC bridge does not support POST /history (HTTP ${pushError.code}) — one-way sync only")
+                                    } else if (pushError is BridgeHttpException && pushError.code in setOf(400, 413)) {
+                                        bridgeHistoryPushDisabled = true
+                                        bridgeHistoryPushPending = false
+                                        pushLog("Bridge /history upload rejected (HTTP ${pushError.code}) — disabling push for this session")
+                                    } else {
+                                        bridgeHistoryPushRetries += 1
+                                        if (bridgeHistoryPushRetries >= BRIDGE_HISTORY_PUSH_MAX_RETRIES) {
+                                            bridgeHistoryPushPending = false
+                                            bridgeHistoryPushDisabled = true
+                                            pushLog("Bridge /history upload failed $bridgeHistoryPushRetries times (${pushError.message}) — disabling push for this session")
+                                        } else {
+                                            val delayMs = BRIDGE_HISTORY_PUSH_BACKOFF_BASE_MS * (1L shl (bridgeHistoryPushRetries - 1))
+                                            bridgeHistoryPushPending = true
+                                            bridgeHistoryPushNextRetryMonoMs = SystemClock.elapsedRealtime() + delayMs
+                                            pushLog("Bridge /history upload failed (${pushError.message}) — retry $bridgeHistoryPushRetries/$BRIDGE_HISTORY_PUSH_MAX_RETRIES in ${delayMs / 1000L}s")
+                                        }
+                                    }
+                                } else {
+                                    bridgeHistoryPushPending = false
+                                    bridgeHistoryPushRetries = 0
+                                    bridgeHistoryPushNextRetryMonoMs = 0L
+                                }
+                            }
                             if (needFullSync) {
                                 bridgeHistorySynced = true
                             }
@@ -705,10 +788,12 @@ class MarsuaRepository(context: Context) {
                         if (!wasActive) {
                             lastBridgeFeedback = null
                         }
+                        var pulledAdded = 0
                         synchronized(stateLock) {
                             if (endpointGen != pollGen) return@synchronized
                             if (delta != null && delta.isNotEmpty()) {
                                 val merge = historyStore.mergeSamples(delta)
+                                pulledAdded = merge.added.size
                                 if (merge.added.isNotEmpty()) {
                                     if (merge.appendedOnly) {
                                         merge.added.forEach { hs ->
@@ -781,12 +866,19 @@ class MarsuaRepository(context: Context) {
                         if (!wasActive) {
                             pushLog("Connected to PC bridge ${cfg.bridgeHost}:${cfg.bridgePort} (zero UDP load)")
                         }
+                        if (needFullSync && (pulledAdded > 0 || pushedAdded > 0)) {
+                            pushLog("Synced history with PC bridge: pulled +$pulledAdded, pushed +$pushedAdded sample(s)")
+                        }
                         // Stay on bridge even if bSnap.online == false (PC is alive and polling the station).
                         continue
                     } else {
                         val reason = stateRes.exceptionOrNull()?.message ?: "stale snapshot from PC bridge"
                         bridgeActive = false
                         bridgeHistorySynced = false
+                        bridgeHistoryPushPending = false
+                        bridgeHistoryPushDisabled = false
+                        bridgeHistoryPushRetries = 0
+                        bridgeHistoryPushNextRetryMonoMs = 0L
                         bridgeLastSyncedTs = null
                         lastBridgeFeedback = null
                         bridgeBackoffUntilMonoMs = SystemClock.elapsedRealtime() + 60_000L

@@ -1,6 +1,7 @@
 package ua.marsua.app
 
 import com.sun.net.httpserver.HttpServer
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -8,6 +9,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import ua.marsua.app.data.AppConfig
+import ua.marsua.app.data.BRIDGE_HISTORY_UPLOAD_BATCH
 import ua.marsua.app.data.BridgeClient
 import ua.marsua.app.data.BridgeHttpException
 import ua.marsua.app.data.BridgeStateResponse
@@ -15,9 +17,12 @@ import ua.marsua.app.data.HistorySample
 import ua.marsua.app.data.HistoryStore
 import ua.marsua.app.data.ModeFeedback
 import ua.marsua.app.data.Snapshot
+import ua.marsua.app.data.encodeBridgeHistory
 import ua.marsua.app.data.normalizeBridgeHost
+import ua.marsua.app.ui.SettingsDraft
 import java.net.InetSocketAddress
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 class BridgeAndMergeTest {
@@ -76,6 +81,19 @@ class BridgeAndMergeTest {
         }
 
         server.createContext("/history") { ex ->
+            if (ex.requestMethod == "POST") {
+                if (ex.requestHeaders.getFirst("X-Marsua-Token") != "secret123") {
+                    ex.sendResponseHeaders(401, -1)
+                    ex.close()
+                    return@createContext
+                }
+                val reqBody = ex.requestBody.readBytes().toString(Charsets.UTF_8)
+                lastModeBody.set(reqBody)
+                val b = """{"ok":true,"added":1}""".toByteArray(Charsets.UTF_8)
+                ex.sendResponseHeaders(200, b.size.toLong())
+                ex.responseBody.use { it.write(b) }
+                return@createContext
+            }
             lastSince.set(ex.requestURI.rawQuery)
             val body = """
                 {
@@ -147,6 +165,27 @@ class BridgeAndMergeTest {
             val fullHist = client.fetchHistory("127.0.0.1", port, "secret123", null).getOrThrow()
             assertEquals(null, lastSince.get())
             assertEquals(2, fullHist.size)
+
+            // POST /history
+            val added = client.postHistory(
+                "127.0.0.1",
+                port,
+                "secret123",
+                listOf(
+                    HistorySample(
+                        tsMillis = now - 15_000L,
+                        soc = 98.0,
+                        capacityWh = 4950.0,
+                        ongridW = -250.0,
+                        offgridW = 110.0,
+                        backupOutputEnergy = 6700.0,
+                        bypass = false,
+                    ),
+                ),
+            ).getOrThrow()
+            assertEquals(1, added)
+            assertTrue(lastModeBody.get().contains("\"ts_millis\":${now - 15_000L}"))
+            assertTrue(lastModeBody.get().contains("\"ongrid_w\":-250"))
 
             // POST /refresh
             assertTrue(client.postRefresh("127.0.0.1", port, "secret123").isSuccess)
@@ -259,5 +298,144 @@ class BridgeAndMergeTest {
         assertTrue(base.requiresWorkerRestartOrRepoll(base.copy(bridgeHost = "192.168.1.5")))
         assertTrue(base.requiresWorkerRestartOrRepoll(base.copy(bridgePort = 30081)))
         assertTrue(base.requiresWorkerRestartOrRepoll(base.copy(bridgeToken = "tok")))
+    }
+
+    @Test
+    fun encodeBridgeHistoryFiltersNonFiniteNumbersAndFitsBatchLimit() {
+        val now = 1_700_000_000_000L
+        val encoded = encodeBridgeHistory(
+            listOf(
+                HistorySample(
+                    tsMillis = now,
+                    soc = Double.NaN,
+                    capacityWh = Double.POSITIVE_INFINITY,
+                    tempC = Double.NEGATIVE_INFINITY,
+                    offgridW = 123.5,
+                    ongridW = Double.NaN,
+                    pvW = Double.POSITIVE_INFINITY,
+                    mode = "UPS",
+                    soh = Double.NEGATIVE_INFINITY,
+                    backupOutputEnergy = 456.7,
+                    batTotalOutputEnergy = Double.NaN,
+                    bypass = true,
+                ),
+            ),
+        )
+        val item = JSONObject(encoded).getJSONArray("samples").getJSONObject(0)
+        assertEquals(now, item.getLong("ts_millis"))
+        assertFalse(item.has("soc"))
+        assertFalse(item.has("capacity_wh"))
+        assertFalse(item.has("temp_c"))
+        assertEquals(123.5, item.getDouble("offgrid_w"), 0.0)
+        assertFalse(item.has("ongrid_w"))
+        assertFalse(item.has("pv_w"))
+        assertEquals("UPS", item.getString("mode"))
+        assertFalse(item.has("soh"))
+        assertEquals(456.7, item.getDouble("backup_output_energy"), 0.0)
+        assertFalse(item.has("bat_total_output_energy"))
+        assertEquals(true, item.getBoolean("bypass"))
+
+        // Verify a full batch of fully populated samples stays comfortably under PC's 2 MB body limit.
+        val fullBatch = (0 until BRIDGE_HISTORY_UPLOAD_BATCH).map { i ->
+            HistorySample(
+                tsMillis = now + i * 15_000L,
+                soc = 99.5,
+                capacityWh = 5120.25,
+                tempC = 24.5,
+                offgridW = 350.75,
+                ongridW = -1200.5,
+                pvW = 450.25,
+                mode = "Passive",
+                soh = 99.0,
+                backupOutputEnergy = 12345.67,
+                batTotalOutputEnergy = 9876.54,
+                bypass = true,
+            )
+        }
+        val batchBytes = encodeBridgeHistory(fullBatch).toByteArray(Charsets.UTF_8).size
+        assertTrue("Expected batch < 1 MB, got $batchBytes bytes", batchBytes < 1024 * 1024)
+    }
+
+    @Test
+    fun postHistoryHandlesHttpErrorCodesAndMultiBatchUpload() {
+        val statusToReturn = AtomicInteger(200)
+        val requestCount = AtomicInteger(0)
+        val receivedTotal = AtomicInteger(0)
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val port = server.address.port
+
+        server.createContext("/history") { ex ->
+            requestCount.incrementAndGet()
+            val body = ex.requestBody.readBytes().toString(Charsets.UTF_8)
+            val status = statusToReturn.get()
+            if (status != 200) {
+                val err = """{"error":"code $status"}""".toByteArray(Charsets.UTF_8)
+                ex.sendResponseHeaders(status, err.size.toLong())
+                ex.responseBody.use { it.write(err) }
+                return@createContext
+            }
+            val count = JSONObject(body).getJSONArray("samples").length()
+            receivedTotal.addAndGet(count)
+            val resp = """{"ok":true,"added":$count}""".toByteArray(Charsets.UTF_8)
+            ex.sendResponseHeaders(200, resp.size.toLong())
+            ex.responseBody.use { it.write(resp) }
+        }
+
+        server.start()
+        try {
+            val client = BridgeClient(connectTimeoutMs = 500, readTimeoutMs = 1500)
+            val sample = listOf(HistorySample(tsMillis = 1_700_000_000_000L, soc = 90.0))
+
+            for (code in listOf(404, 405, 400, 413)) {
+                statusToReturn.set(code)
+                val res = client.postHistory("127.0.0.1", port, "", sample)
+                assertTrue(res.isFailure)
+                assertEquals(code, (res.exceptionOrNull() as BridgeHttpException).code)
+            }
+
+            // Multi-batch upload across two chunks when > BRIDGE_HISTORY_UPLOAD_BATCH.
+            statusToReturn.set(200)
+            requestCount.set(0)
+            receivedTotal.set(0)
+            val total = BRIDGE_HISTORY_UPLOAD_BATCH + 125
+            val samples = (0 until total).map { i ->
+                HistorySample(tsMillis = 1_700_000_000_000L + i * 1000L, soc = 80.0 + (i % 20))
+            }
+            var totalAdded = 0
+            for (chunk in samples.chunked(BRIDGE_HISTORY_UPLOAD_BATCH)) {
+                totalAdded += client.postHistory("127.0.0.1", port, "", chunk).getOrThrow()
+            }
+            assertEquals(2, requestCount.get())
+            assertEquals(total, receivedTotal.get())
+            assertEquals(total, totalAdded)
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun settingsDraftDirtyTracksChangesAndReverts() {
+        val base = AppConfig(ip = "192.168.1.100", port = 30000, pollIntervalSecs = 15L, timeoutMs = 5000L)
+        val initial = SettingsDraft.fromConfig(base)
+        assertFalse(initial.isDirty(base))
+
+        // Changing a value marks the draft dirty; reverting it clears dirty.
+        val changed = initial.copy(ip = "192.168.1.25")
+        assertTrue(changed.isDirty(base))
+        assertFalse(changed.copy(ip = "192.168.1.100").isDirty(base))
+
+        // Leading/trailing whitespace does not trigger dirty.
+        assertFalse(initial.copy(ip = " 192.168.1.100 ").isDirty(base))
+
+        // Slider rounding to whole seconds / 100ms steps clears dirty when returned.
+        assertFalse(initial.copy(intervalSec = 15.2f).isDirty(base))
+        assertTrue(initial.copy(intervalSec = 16f).isDirty(base))
+        assertFalse(initial.copy(timeoutMs = 5040f).isDirty(base))
+        assertTrue(initial.copy(timeoutMs = 5100f).isDirty(base))
+
+        // Toggling a checkbox and reverting it clears dirty.
+        val toggled = initial.copy(bridgeEnabled = true)
+        assertTrue(toggled.isDirty(base))
+        assertFalse(toggled.copy(bridgeEnabled = false).isDirty(base))
     }
 }
