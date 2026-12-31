@@ -29,3 +29,6 @@ Thumbs.db
 *_sources.md
 history.jsonl
 config.json
+
+# Collected build artifacts
+builds/
