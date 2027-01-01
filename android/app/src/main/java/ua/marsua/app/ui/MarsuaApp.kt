@@ -39,6 +39,7 @@ import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -53,6 +54,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -124,6 +128,7 @@ private val SettingsDraftSaver = Saver<SettingsDraft, List<Any>>(
     },
 )
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MarsuaApp(repository: MarsuaRepository) {
     val context = LocalContext.current
@@ -247,23 +252,44 @@ fun MarsuaApp(repository: MarsuaRepository) {
                 }
             } else null
 
-            when (curTab) {
-                0 -> OverviewScreen(
-                    state = curState,
-                    onApplyMode = { mode, pw, cd -> repository.beginModeChange(mode, pw, cd) },
-                    onClearModeFeedback = { repository.clearModeFeedback() },
-                    onShowInfo = { title, body -> dialogInfo = title to body },
-                    scrollableHeader = curHeader,
+            if (curTab == 0 || curTab == 1) {
+                val pullToRefreshState = rememberPullToRefreshState()
+                PullToRefreshBox(
+                    isRefreshing = curState.isRefreshing,
+                    onRefresh = { repository.refreshNow() },
+                    state = pullToRefreshState,
                     modifier = Modifier.fillMaxSize(),
-                )
-                1 -> LogsScreen(
-                    state = curState,
-                    onClearLogs = { repository.clearLogs() },
-                    onToast = { ok, msg -> toast = ok to msg },
-                    scrollableHeader = curHeader,
-                    modifier = Modifier.fillMaxSize(),
-                )
-                2 -> SettingsScreen(
+                    indicator = {
+                        PullToRefreshDefaults.Indicator(
+                            state = pullToRefreshState,
+                            isRefreshing = curState.isRefreshing,
+                            containerColor = MarsuaColors.BgCardAlt,
+                            color = MarsuaColors.AccentCyan,
+                            modifier = Modifier.align(Alignment.TopCenter),
+                        )
+                    },
+                ) {
+                    if (curTab == 0) {
+                        OverviewScreen(
+                            state = curState,
+                            onApplyMode = { mode, pw, cd -> repository.beginModeChange(mode, pw, cd) },
+                            onClearModeFeedback = { repository.clearModeFeedback() },
+                            onShowInfo = { title, body -> dialogInfo = title to body },
+                            scrollableHeader = curHeader,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    } else {
+                        LogsScreen(
+                            state = curState,
+                            onClearLogs = { repository.clearLogs() },
+                            onToast = { ok, msg -> toast = ok to msg },
+                            scrollableHeader = curHeader,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+                }
+            } else {
+                SettingsScreen(
                     config = curState.config,
                     draft = curDraft,
                     onDraftChange = { settingsDraft = it },

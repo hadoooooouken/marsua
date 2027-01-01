@@ -122,15 +122,24 @@ fun LogsScreen(
                         .padding(10.dp),
                 ) {
                     if (state.logs.isEmpty()) {
-                        Text(
-                            s.noLogEntries,
-                            color = MarsuaColors.TextMuted,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 12.sp,
-                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .verticalScroll(rememberScrollState()),
+                        ) {
+                            Text(
+                                s.noLogEntries,
+                                color = MarsuaColors.TextMuted,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 12.sp,
+                            )
+                        }
                     } else {
                         SelectionContainer {
-                            LazyColumn(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            LazyColumn(
+                                modifier = Modifier.fillMaxSize(),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
                                 items(
                                     items = state.logs,
                                     key = { it.seq },

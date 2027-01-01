@@ -10,13 +10,19 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import ua.marsua.app.data.AppConfig
 import ua.marsua.app.data.BRIDGE_HISTORY_UPLOAD_BATCH
+import ua.marsua.app.data.BRIDGE_REFRESH_INITIAL_DELAY_MS
+import ua.marsua.app.data.BRIDGE_REFRESH_POLL_INTERVAL_MS
+import ua.marsua.app.data.BRIDGE_REFRESH_TIMEOUT_MS
 import ua.marsua.app.data.BridgeClient
 import ua.marsua.app.data.BridgeHttpException
+import ua.marsua.app.data.BridgeRefreshWaitResult
 import ua.marsua.app.data.BridgeStateResponse
 import ua.marsua.app.data.HistorySample
 import ua.marsua.app.data.HistoryStore
 import ua.marsua.app.data.ModeFeedback
 import ua.marsua.app.data.Snapshot
+import ua.marsua.app.data.WorkerCommand
+import ua.marsua.app.data.awaitBridgeRefreshSnapshot
 import ua.marsua.app.data.encodeBridgeHistory
 import ua.marsua.app.data.normalizeBridgeHost
 import ua.marsua.app.ui.SettingsDraft
@@ -437,5 +443,172 @@ class BridgeAndMergeTest {
         val toggled = initial.copy(bridgeEnabled = true)
         assertTrue(toggled.isDirty(base))
         assertFalse(toggled.copy(bridgeEnabled = false).isDirty(base))
+    }
+
+    private fun sampleBridgeState(now: Long, snapTs: Long?): BridgeStateResponse = BridgeStateResponse(
+        serverTsMillis = now,
+        pollIntervalSecs = 15L,
+        endpointIp = "192.168.1.100",
+        endpointPort = 30000,
+        pendingMode = null,
+        modeFeedback = null,
+        snapshot = Snapshot(
+            tsMillis = snapTs,
+            lastOkTsMillis = snapTs,
+            online = snapTs != null,
+        ),
+    )
+
+    @Test
+    fun awaitBridgeRefreshSnapshotPollsUntilNewTimestamp() {
+        val now = 1_700_000_100_000L
+        val baselineTs = now - 10_000L
+        val updatedTs = now - 1_000L
+        var mono = 0L
+        val delays = mutableListOf<Long>()
+        var calls = 0
+
+        val result = awaitBridgeRefreshSnapshot(
+            baselineTsMillis = baselineTs,
+            isStopped = { false },
+            monotonicMs = { mono },
+            waitForCmd = { ms ->
+                delays.add(ms)
+                mono += ms
+                null
+            },
+            fetchState = {
+                calls += 1
+                val ts = if (calls < 3) baselineTs else updatedTs
+                Result.success(sampleBridgeState(now = now, snapTs = ts))
+            },
+        )
+
+        assertTrue(result is BridgeRefreshWaitResult.Fresh)
+        assertEquals(updatedTs, (result as BridgeRefreshWaitResult.Fresh).state.snapshot.tsMillis)
+        assertEquals(3, calls)
+        assertEquals(
+            listOf(
+                BRIDGE_REFRESH_INITIAL_DELAY_MS,
+                BRIDGE_REFRESH_POLL_INTERVAL_MS,
+                BRIDGE_REFRESH_POLL_INTERVAL_MS,
+            ),
+            delays,
+        )
+    }
+
+    @Test
+    fun awaitBridgeRefreshSnapshotTimesOutWithLastFreshState() {
+        val now = 1_700_000_100_000L
+        val baselineTs = now - 10_000L
+        var mono = 0L
+        var calls = 0
+
+        val result = awaitBridgeRefreshSnapshot(
+            baselineTsMillis = baselineTs,
+            isStopped = { false },
+            monotonicMs = { mono },
+            waitForCmd = { ms ->
+                mono += ms
+                null
+            },
+            fetchState = {
+                calls += 1
+                Result.success(sampleBridgeState(now = now, snapTs = baselineTs))
+            },
+        )
+
+        assertTrue(result is BridgeRefreshWaitResult.TimedOut)
+        assertEquals(baselineTs, (result as BridgeRefreshWaitResult.TimedOut).lastState?.snapshot?.tsMillis)
+        assertTrue("Expected timeout >= $BRIDGE_REFRESH_TIMEOUT_MS ms, got $mono ms", mono >= BRIDGE_REFRESH_TIMEOUT_MS)
+        assertTrue(calls >= 2)
+    }
+
+    @Test
+    fun awaitBridgeRefreshSnapshotHandlesBaselineNullUntilFirstSnapshot() {
+        val now = 1_700_000_100_000L
+        val firstTs = now - 500L
+        var mono = 0L
+        var calls = 0
+
+        val result = awaitBridgeRefreshSnapshot(
+            baselineTsMillis = null,
+            isStopped = { false },
+            monotonicMs = { mono },
+            waitForCmd = { ms ->
+                mono += ms
+                null
+            },
+            fetchState = {
+                calls += 1
+                val ts = if (calls == 1) null else firstTs
+                Result.success(sampleBridgeState(now = now, snapTs = ts))
+            },
+        )
+
+        assertTrue(result is BridgeRefreshWaitResult.Fresh)
+        assertEquals(firstTs, (result as BridgeRefreshWaitResult.Fresh).state.snapshot.tsMillis)
+        assertEquals(2, calls)
+    }
+
+    @Test
+    fun awaitBridgeRefreshSnapshotAbortsOnInterruptStopOrFailure() {
+        val now = 1_700_000_100_000L
+        val baselineTs = now - 10_000L
+        var mono = 0L
+
+        // Interrupted by new command during initial delay.
+        var fetchCalled = false
+        val interrupted = awaitBridgeRefreshSnapshot(
+            baselineTsMillis = baselineTs,
+            isStopped = { false },
+            monotonicMs = { mono },
+            waitForCmd = { WorkerCommand.RefreshNow },
+            fetchState = {
+                fetchCalled = true
+                Result.success(sampleBridgeState(now = now, snapTs = baselineTs))
+            },
+        )
+        assertTrue(interrupted is BridgeRefreshWaitResult.Interrupted)
+        assertFalse(fetchCalled)
+
+        // Bridge error aborts immediately for UDP fallback.
+        mono = 0L
+        val failed = awaitBridgeRefreshSnapshot(
+            baselineTsMillis = baselineTs,
+            isStopped = { false },
+            monotonicMs = { mono },
+            waitForCmd = { ms ->
+                mono += ms
+                null
+            },
+            fetchState = { Result.failure(BridgeHttpException(502, "bad gateway")) },
+        )
+        assertTrue(failed is BridgeRefreshWaitResult.Failed)
+        assertEquals("bad gateway", (failed as BridgeRefreshWaitResult.Failed).reason)
+
+        // Stale snapshot aborts immediately for UDP fallback.
+        mono = 0L
+        val stale = awaitBridgeRefreshSnapshot(
+            baselineTsMillis = baselineTs,
+            isStopped = { false },
+            monotonicMs = { mono },
+            waitForCmd = { ms ->
+                mono += ms
+                null
+            },
+            fetchState = { Result.success(sampleBridgeState(now = now, snapTs = now - 120_000L)) },
+        )
+        assertTrue(stale is BridgeRefreshWaitResult.Failed)
+
+        // Worker stop aborts cleanly.
+        val stopped = awaitBridgeRefreshSnapshot(
+            baselineTsMillis = baselineTs,
+            isStopped = { true },
+            monotonicMs = { 0L },
+            waitForCmd = { null },
+            fetchState = { error("should not be called") },
+        )
+        assertTrue(stopped is BridgeRefreshWaitResult.Stopped)
     }
 }

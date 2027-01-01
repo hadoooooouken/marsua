@@ -24,6 +24,73 @@ import kotlin.math.roundToLong
 
 private const val BRIDGE_HISTORY_PUSH_MAX_RETRIES = 3
 private const val BRIDGE_HISTORY_PUSH_BACKOFF_BASE_MS = 30_000L
+internal const val BRIDGE_REFRESH_INITIAL_DELAY_MS = 1800L
+internal const val BRIDGE_REFRESH_POLL_INTERVAL_MS = 900L
+internal const val BRIDGE_REFRESH_TIMEOUT_MS = 6000L
+
+internal sealed class BridgeRefreshWaitResult {
+    data class Fresh(val state: BridgeStateResponse) : BridgeRefreshWaitResult()
+    data class TimedOut(val lastState: BridgeStateResponse?) : BridgeRefreshWaitResult()
+    data class Failed(val reason: String) : BridgeRefreshWaitResult()
+    data class Interrupted(val cmd: WorkerCommand) : BridgeRefreshWaitResult()
+    data object Stopped : BridgeRefreshWaitResult()
+}
+
+internal fun awaitBridgeRefreshSnapshot(
+    baselineTsMillis: Long?,
+    isStopped: () -> Boolean,
+    monotonicMs: () -> Long,
+    waitForCmd: (Long) -> WorkerCommand?,
+    fetchState: () -> Result<BridgeStateResponse>,
+    initialDelayMs: Long = BRIDGE_REFRESH_INITIAL_DELAY_MS,
+    pollIntervalMs: Long = BRIDGE_REFRESH_POLL_INTERVAL_MS,
+    timeoutMs: Long = BRIDGE_REFRESH_TIMEOUT_MS,
+): BridgeRefreshWaitResult {
+    val deadlineMono = monotonicMs() + timeoutMs.coerceAtLeast(0L)
+    var lastFresh: BridgeStateResponse? = null
+    var firstWait = true
+
+    while (true) {
+        if (isStopped()) return BridgeRefreshWaitResult.Stopped
+
+        val remainingBeforeWait = deadlineMono - monotonicMs()
+        if (remainingBeforeWait <= 0L) {
+            return BridgeRefreshWaitResult.TimedOut(lastFresh)
+        }
+
+        val delayMs = if (firstWait) {
+            firstWait = false
+            minOf(initialDelayMs.coerceAtLeast(0L), remainingBeforeWait)
+        } else {
+            minOf(pollIntervalMs.coerceAtLeast(0L), remainingBeforeWait)
+        }
+
+        if (delayMs > 0L) {
+            val cmd = waitForCmd(delayMs)
+            if (isStopped()) return BridgeRefreshWaitResult.Stopped
+            if (cmd != null) return BridgeRefreshWaitResult.Interrupted(cmd)
+        }
+
+        val res = fetchState()
+        if (isStopped()) return BridgeRefreshWaitResult.Stopped
+
+        val state = res.getOrNull()
+        if (state == null || !state.isFresh()) {
+            val reason = res.exceptionOrNull()?.message ?: "stale snapshot from PC bridge"
+            return BridgeRefreshWaitResult.Failed(reason)
+        }
+
+        lastFresh = state
+        val snapTs = state.snapshot.tsMillis
+        if (snapTs != null && snapTs != baselineTsMillis) {
+            return BridgeRefreshWaitResult.Fresh(state)
+        }
+
+        if (monotonicMs() >= deadlineMono) {
+            return BridgeRefreshWaitResult.TimedOut(lastFresh)
+        }
+    }
+}
 
 data class LogEntry(val seq: Long, val text: String)
 
@@ -57,6 +124,7 @@ data class MarsuaUiState(
     val pendingMode: String? = null,
     val endpointGen: Long = 0L,
     val isPolling: Boolean = false,
+    val isRefreshing: Boolean = false,
     val dataSource: DataSource = DataSource.DIRECT_UDP,
 )
 
@@ -128,6 +196,8 @@ class MarsuaRepository(context: Context) {
     private var pendingModeChecks: Int = 0
     private val warmupLatch = CountDownLatch(1)
     private val logSeq = AtomicLong(1L)
+    private var latestRefreshSeq: Long = 0L
+    private var handledRefreshSeq: Long = 0L
     private var lastNetwork: Network? = null
 
     private var workerSession: WorkerSession? = null
@@ -247,9 +317,10 @@ class MarsuaRepository(context: Context) {
     private fun syncWorkerStateLocked() {
         val shouldRun = uiForeground || serviceRunning
         if (shouldRun && workerSession == null) {
+            handledRefreshSeq = latestRefreshSeq
             val session = WorkerSession()
             workerSession = session
-            _state.update { it.copy(isPolling = true) }
+            _state.update { it.copy(isPolling = true, isRefreshing = false) }
             session.thread = Thread({ runWorkerLoop(session) }, "marsua-poller").apply {
                 isDaemon = true
                 start()
@@ -257,13 +328,30 @@ class MarsuaRepository(context: Context) {
         } else if (!shouldRun && workerSession != null) {
             workerSession?.stop()
             workerSession = null
-            _state.update { it.copy(isPolling = false) }
+            handledRefreshSeq = latestRefreshSeq
+            _state.update { it.copy(isPolling = false, isRefreshing = false) }
         }
     }
 
     fun refreshNow() {
         synchronized(stateLock) {
-            workerSession?.cmdQueue?.offer(WorkerCommand.RefreshNow)
+            val session = workerSession ?: return
+            if (session.cmdQueue.offer(WorkerCommand.RefreshNow)) {
+                latestRefreshSeq += 1L
+                _state.update { it.copy(isRefreshing = true) }
+            }
+        }
+    }
+
+    private fun finishManualRefresh(seq: Long) {
+        if (seq <= 0L) return
+        synchronized(stateLock) {
+            if (seq > handledRefreshSeq) {
+                handledRefreshSeq = seq
+            }
+            if (handledRefreshSeq >= latestRefreshSeq) {
+                _state.update { if (it.isRefreshing) it.copy(isRefreshing = false) else it }
+            }
         }
     }
 
@@ -421,6 +509,7 @@ class MarsuaRepository(context: Context) {
         var bridgeLastSyncedTs: Long? = null
         var lastBridgeHistoryError: String? = null
         var lastBridgeFeedback: ModeFeedback? = null
+        var activeRefreshSeq = 0L
         val pendingCmds = ArrayDeque<WorkerCommand>()
 
         pushLog(
@@ -448,9 +537,11 @@ class MarsuaRepository(context: Context) {
             while (!isStopped()) {
                 var forcePoll = false
                 var forceDevice = false
+                var prefetchedBridgeState: BridgeStateResponse? = null
+                var bridgeFallbackFromRefresh = false
                 val intervalMs = cfg.pollIntervalSecs.coerceAtLeast(5L) * 1000L
                 val nowMono = SystemClock.elapsedRealtime()
-                val waitMs = if (lastPollMonoMs == 0L) {
+                val waitMs = if (lastPollMonoMs == 0L || activeRefreshSeq > 0L) {
                     0L
                 } else {
                     (intervalMs - (nowMono - lastPollMonoMs)).coerceIn(0L, 250L)
@@ -472,16 +563,53 @@ class MarsuaRepository(context: Context) {
                     }
 
                     is WorkerCommand.RefreshNow -> {
+                        val reqSeq = synchronized(stateLock) { latestRefreshSeq }
+                        activeRefreshSeq = maxOf(activeRefreshSeq, reqSeq)
                         bridgeBackoffUntilMonoMs = 0L
                         forcePoll = true
                         forceDevice = true
                         if (cfg.bridgeEnabled && cfg.bridgeHost.isNotBlank() && bridgeActive) {
+                            val baselineTs = bridgeLastSnapTsMillis ?: _state.value.snapshot.tsMillis
                             val r = bridgeClient.postRefresh(cfg.bridgeHost, cfg.bridgePort, cfg.bridgeToken)
                             if (r.isSuccess) {
-                                val interrupted = waitForCmd(1800L)
-                                if (interrupted != null) {
-                                    pendingCmds.addLast(interrupted)
-                                    continue
+                                val waitResult = awaitBridgeRefreshSnapshot(
+                                    baselineTsMillis = baselineTs,
+                                    isStopped = isStopped,
+                                    monotonicMs = { SystemClock.elapsedRealtime() },
+                                    waitForCmd = ::waitForCmd,
+                                    fetchState = { bridgeClient.fetchState(cfg.bridgeHost, cfg.bridgePort, cfg.bridgeToken) },
+                                )
+                                when (waitResult) {
+                                    is BridgeRefreshWaitResult.Fresh -> {
+                                        prefetchedBridgeState = waitResult.state
+                                    }
+                                    is BridgeRefreshWaitResult.TimedOut -> {
+                                        if (waitResult.lastState != null) {
+                                            prefetchedBridgeState = waitResult.lastState
+                                            pushLog("Bridge /refresh timed out waiting for a new snapshot — keeping latest bridge state")
+                                        }
+                                    }
+                                    is BridgeRefreshWaitResult.Failed -> {
+                                        bridgeActive = false
+                                        bridgeHistorySynced = false
+                                        bridgeHistoryPushPending = false
+                                        bridgeHistoryPushDisabled = false
+                                        bridgeHistoryPushRetries = 0
+                                        bridgeHistoryPushNextRetryMonoMs = 0L
+                                        bridgeLastSyncedTs = null
+                                        lastBridgeHistoryError = null
+                                        lastBridgeFeedback = null
+                                        bridgeBackoffUntilMonoMs = SystemClock.elapsedRealtime() + 60_000L
+                                        bridgeFallbackFromRefresh = true
+                                        pushLog("Bridge unavailable during /refresh wait (${waitResult.reason}) — falling back to direct UDP (retry in 60s)")
+                                    }
+                                    is BridgeRefreshWaitResult.Interrupted -> {
+                                        pendingCmds.addLast(waitResult.cmd)
+                                        continue
+                                    }
+                                    is BridgeRefreshWaitResult.Stopped -> {
+                                        break
+                                    }
                                 }
                             } else {
                                 bridgeActive = false
@@ -494,6 +622,7 @@ class MarsuaRepository(context: Context) {
                                 lastBridgeHistoryError = null
                                 lastBridgeFeedback = null
                                 bridgeBackoffUntilMonoMs = SystemClock.elapsedRealtime() + 60_000L
+                                bridgeFallbackFromRefresh = true
                                 pushLog("Bridge /refresh failed (${r.exceptionOrNull()?.message}) — falling back to UDP")
                             }
                         }
@@ -685,16 +814,18 @@ class MarsuaRepository(context: Context) {
                     intervalMs
                 }
                 val due = lastPollMonoMs == 0L || (SystemClock.elapsedRealtime() - lastPollMonoMs) >= effectiveIntervalMs
-                if (!forcePoll && !due) continue
+                if (!forcePoll && activeRefreshSeq == 0L && !due) continue
 
                 val pollGen: Long = synchronized(stateLock) { endpointGen }
 
                 // 0. Try PC HTTP bridge first when enabled & not in backoff.
-                val tryBridge = cfg.bridgeEnabled &&
+                val tryBridge = !bridgeFallbackFromRefresh &&
+                    cfg.bridgeEnabled &&
                     cfg.bridgeHost.isNotBlank() &&
                     SystemClock.elapsedRealtime() >= bridgeBackoffUntilMonoMs
                 if (tryBridge) {
-                    val stateRes = bridgeClient.fetchState(cfg.bridgeHost, cfg.bridgePort, cfg.bridgeToken)
+                    val stateRes = prefetchedBridgeState?.let { Result.success(it) }
+                        ?: bridgeClient.fetchState(cfg.bridgeHost, cfg.bridgePort, cfg.bridgeToken)
                     if (isStopped()) break
                     val bridgeState = stateRes.getOrNull()
                     if (bridgeState != null && bridgeState.isFresh()) {
@@ -804,8 +935,12 @@ class MarsuaRepository(context: Context) {
                             lastBridgeFeedback = null
                         }
                         var pulledAdded = 0
+                        var endpointChangedDuringPoll = false
                         synchronized(stateLock) {
-                            if (endpointGen != pollGen) return@synchronized
+                            if (endpointGen != pollGen) {
+                                endpointChangedDuringPoll = true
+                                return@synchronized
+                            }
                             if (delta != null && delta.isNotEmpty()) {
                                 val merge = historyStore.mergeSamples(delta)
                                 pulledAdded = merge.added.size
@@ -878,11 +1013,22 @@ class MarsuaRepository(context: Context) {
                                 lastBridgeFeedback = bridgeState.modeFeedback
                             }
                         }
+                        if (endpointChangedDuringPoll) {
+                            if (activeRefreshSeq > 0L) {
+                                finishManualRefresh(activeRefreshSeq)
+                                activeRefreshSeq = 0L
+                            }
+                            continue
+                        }
                         if (!wasActive) {
                             pushLog("Connected to PC bridge ${cfg.bridgeHost}:${cfg.bridgePort} (zero UDP load)")
                         }
                         if (needFullSync && (pulledAdded > 0 || pushedAdded > 0)) {
                             pushLog("Synced history with PC bridge: pulled +$pulledAdded, pushed +$pushedAdded sample(s)")
+                        }
+                        if (activeRefreshSeq > 0L) {
+                            finishManualRefresh(activeRefreshSeq)
+                            activeRefreshSeq = 0L
                         }
                         // Stay on bridge even if bSnap.online == false (PC is alive and polling the station).
                         continue
@@ -1238,6 +1384,11 @@ class MarsuaRepository(context: Context) {
                     committedSnap = snap
                 }
 
+                if (activeRefreshSeq > 0L) {
+                    finishManualRefresh(activeRefreshSeq)
+                    activeRefreshSeq = 0L
+                }
+
                 val snap = committedSnap ?: continue
                 if (snap.online) {
                     val bypassTag = if (snap.isLikelyBypass) " [bypass]" else ""
@@ -1255,6 +1406,9 @@ class MarsuaRepository(context: Context) {
                 }
             }
         } finally {
+            if (activeRefreshSeq > 0L) {
+                finishManualRefresh(activeRefreshSeq)
+            }
             client.close()
         }
     }
