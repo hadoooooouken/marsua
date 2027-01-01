@@ -34,7 +34,7 @@
             android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Local LAN UDP monitoring of Marstek VenusE 3.0 battery station" />
+                android:value="Local LAN UDP monitoring of Marstek Venus E GEN 3.0 battery station" />
         </service>
     </application>
 </manifest>

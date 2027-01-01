@@ -8,7 +8,7 @@ import java.net.SocketTimeoutException
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Shared ephemeral UDP socket JSON-RPC client for Marstek VenusE 3.0.
+ * Shared ephemeral UDP socket JSON-RPC client for Marstek Venus E GEN 3.0.
  * Never binds port 30000 and enforces 750 ms inter-call spacing.
  * Thread-safe close(): closing the socket immediately unblocks any pending receive().
  */

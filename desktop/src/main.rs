@@ -11,7 +11,7 @@ mod tray;
 use app::MarsuaApp;
 use eframe::egui::{self, IconData, Vec2};
 
-const WINDOW_TITLE: &str = "marsua — Marstek VenusE 3.0";
+const WINDOW_TITLE: &str = "marsua — Marstek Venus E GEN 3.0";
 const WINDOW_ICON_RGBA: &[u8] = include_bytes!("../assets/logo_64.rgba");
 
 fn build_window_icon() -> IconData {

@@ -2,7 +2,7 @@
 name = "marsua"
 version = "0.2.1"
 edition = "2024"
-description = "Local desktop monitor for Marstek VenusE 3.0"
+description = "Local desktop monitor for Marstek Venus E GEN 3.0"
 
 [dependencies]
 eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "clipboard", "links"] }

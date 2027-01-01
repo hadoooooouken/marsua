@@ -2,7 +2,7 @@
 
 **English** · [Українська](README.uk.md)
 
-Local-first monitor for **Marstek VenusE 3.0** with matching **Windows desktop** and **Android** apps.
+Local-first monitor for **Marstek Venus E GEN 3.0** with matching **Windows desktop** and **Android** apps.
 
 > **Disclaimer:** `marsua` is **not** a full replacement for the official Marstek mobile app. It is a lightweight, more convenient local monitor for everyday telemetry, quick mode switching, charts, and outage tracking. Initial station setup, firmware updates, Wi-Fi configuration, and safety-sensitive settings (such as UPS Charge Power) should still be done in the official Marstek app.
 
@@ -140,4 +140,4 @@ This project is designed for private local networks. It stores no cloud credenti
 
 ## Maintenance
 
-This is a personal project built specifically for **Marstek VenusE 3.0**. Support for other stations is not planned, and bug fixes will only be made if I run into them myself.
+This is a personal project built specifically for **Marstek Venus E GEN 3.0**. Support for other stations is not planned, and bug fixes will only be made if I run into them myself.

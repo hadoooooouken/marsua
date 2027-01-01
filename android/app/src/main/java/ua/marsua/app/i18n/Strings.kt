@@ -228,7 +228,7 @@ data class Strings(
             settingsNote = "Note: marsua reuses a single ephemeral UDP socket (never binds port 30000), avoiding conflicts with other apps. Recommended poll interval: 15–30s.",
 
             notifChannelName = "Station monitoring",
-            notifChannelDesc = "Live status of Marstek VenusE 3.0",
+            notifChannelDesc = "Live status of Marstek Venus E GEN 3.0",
             notifRefresh = "Refresh",
             notifConnecting = "Connecting...",
             notifPermissionDenied = "Notification permission is required for background monitoring",
@@ -340,7 +340,7 @@ data class Strings(
             settingsNote = "Примітка: marsua повторно використовує один ефемерний UDP-сокет (не займає порт 30000), щоб уникати конфліктів з іншими застосунками. Рекомендований інтервал опитування: 15–30 с.",
 
             notifChannelName = "Моніторинг станції",
-            notifChannelDesc = "Поточний стан Marstek VenusE 3.0",
+            notifChannelDesc = "Поточний стан Marstek Venus E GEN 3.0",
             notifRefresh = "Оновити",
             notifConnecting = "Підключення...",
             notifPermissionDenied = "Для фонового моніторингу потрібен дозвіл на сповіщення",
