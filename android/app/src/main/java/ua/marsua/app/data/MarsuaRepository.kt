@@ -419,6 +419,7 @@ class MarsuaRepository(context: Context) {
         var bridgeHistoryPushRetries = 0
         var bridgeHistoryPushNextRetryMonoMs = 0L
         var bridgeLastSyncedTs: Long? = null
+        var lastBridgeHistoryError: String? = null
         var lastBridgeFeedback: ModeFeedback? = null
         val pendingCmds = ArrayDeque<WorkerCommand>()
 
@@ -490,6 +491,7 @@ class MarsuaRepository(context: Context) {
                                 bridgeHistoryPushRetries = 0
                                 bridgeHistoryPushNextRetryMonoMs = 0L
                                 bridgeLastSyncedTs = null
+                                lastBridgeHistoryError = null
                                 lastBridgeFeedback = null
                                 bridgeBackoffUntilMonoMs = SystemClock.elapsedRealtime() + 60_000L
                                 pushLog("Bridge /refresh failed (${r.exceptionOrNull()?.message}) — falling back to UDP")
@@ -506,6 +508,7 @@ class MarsuaRepository(context: Context) {
                         bridgeHistoryPushRetries = 0
                         bridgeHistoryPushNextRetryMonoMs = 0L
                         bridgeLastSyncedTs = null
+                        lastBridgeHistoryError = null
                     }
 
                     is WorkerCommand.UpdateConfig -> {
@@ -528,6 +531,7 @@ class MarsuaRepository(context: Context) {
                         bridgeHistoryPushRetries = 0
                         bridgeHistoryPushNextRetryMonoMs = 0L
                         bridgeLastSyncedTs = null
+                        lastBridgeHistoryError = null
                         lastBridgeFeedback = null
                         pushLog(
                             "Settings updated: ${cfg.ip}:${cfg.port} · interval ${cfg.pollIntervalSecs}s · CT=${if (cfg.pollEmMeter) "on" else "off"} · bridge=${if (cfg.bridgeEnabled && cfg.bridgeHost.isNotBlank()) "${cfg.bridgeHost}:${cfg.bridgePort}" else "off"}",
@@ -581,6 +585,7 @@ class MarsuaRepository(context: Context) {
                                 bridgeHistoryPushRetries = 0
                                 bridgeHistoryPushNextRetryMonoMs = 0L
                                 bridgeLastSyncedTs = null
+                                lastBridgeHistoryError = null
                                 lastBridgeFeedback = null
                                 bridgeBackoffUntilMonoMs = SystemClock.elapsedRealtime() + 60_000L
                                 pushLog("Bridge /mode failed (${bridgeRes.exceptionOrNull()?.message}) — falling back to direct UDP")
@@ -710,6 +715,16 @@ class MarsuaRepository(context: Context) {
                             bridgeClient.fetchHistory(cfg.bridgeHost, cfg.bridgePort, cfg.bridgeToken, sinceArg)
                         } else {
                             null
+                        }
+                        if (deltaRes != null && deltaRes.isFailure) {
+                            val errMsg = deltaRes.exceptionOrNull()?.message ?: "unknown error"
+                            val scope = if (sinceArg != null) "?since=$sinceArg" else "(full)"
+                            if (errMsg != lastBridgeHistoryError) {
+                                lastBridgeHistoryError = errMsg
+                                pushLog("Bridge /history $scope failed: $errMsg")
+                            }
+                        } else if (deltaRes != null && deltaRes.isSuccess) {
+                            lastBridgeHistoryError = null
                         }
                         val delta = deltaRes?.getOrNull()
                         var pushedAdded = 0
@@ -880,6 +895,7 @@ class MarsuaRepository(context: Context) {
                         bridgeHistoryPushRetries = 0
                         bridgeHistoryPushNextRetryMonoMs = 0L
                         bridgeLastSyncedTs = null
+                        lastBridgeHistoryError = null
                         lastBridgeFeedback = null
                         bridgeBackoffUntilMonoMs = SystemClock.elapsedRealtime() + 60_000L
                         pushLog("PC bridge unavailable ($reason) — falling back to direct UDP (retry in 60s)")

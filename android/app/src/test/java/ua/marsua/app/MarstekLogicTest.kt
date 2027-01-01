@@ -314,8 +314,10 @@ class MarstekLogicTest {
         // Counter rollover resets
         assertEquals(false, t.update(bpInput(t0 + 4 * min, 0.0, 100.0, 5120.0, 85.0, 0.0)))
         assertEquals(true, t.update(bpInput(t0 + 7 * min, 0.0, 100.0, 5120.0, 85.0, 15.0)))
-        // >15 min gap clears latch
-        assertEquals(false, t.update(bpInput(t0 + 25 * min, 0.0, 100.0, 5120.0, 85.0, 100.0)))
+        // >15 min gap with unchanged batTotalOutputEnergy, full SoC before/after, and +85 Wh backup energy stays in bypass
+        assertEquals(true, t.update(bpInput(t0 + 25 * min, 0.0, 100.0, 5120.0, 85.0, 100.0)))
+        // Verify baseline was re-anchored to t0 + 25m (backup=100.0): a rollback to 90.0 (> old 15.0) resets latch
+        assertEquals(false, t.update(bpInput(t0 + 26 * min, 0.0, 100.0, 5120.0, 85.0, 90.0)))
 
         // Reject inherit if battery dropped right after charging stops
         val t2 = BypassTracker()
@@ -461,6 +463,125 @@ class MarstekLogicTest {
         assertEquals(false, t.update(bpInput(t0 + 5 * min, 0.0, 100.0, 5120.0, 85.0, 5520.0)))
         assertEquals(true, t.update(bpInput(t0 + 8 * min, 0.0, 100.0, 5120.0, 85.0, 5536.0)))
         assertEquals(false, t.update(bpInput(t0 + 7 * min, 0.0, 100.0, 5120.0, 85.0, 5537.0)))
+    }
+
+    @Test
+    fun bypassTrackerCrossGapValidationAndColdStart() {
+        val t0 = 1_700_000_000_000L
+        val gapMs = 191L * min // matches 23:58:33 -> 03:09:40
+
+        // 1. Cold start from history + live poll after >15m gap confirms bypass immediately
+        val hist = listOf(
+            HistorySample(
+                tsMillis = t0,
+                soc = 100.0,
+                capacityWh = 5120.0,
+                ongridW = 0.0,
+                backupOutputEnergy = 15213.0,
+                batTotalOutputEnergy = 156.0,
+                bypass = true,
+            ),
+        )
+        val cold = BypassTracker.fromHistory(hist)
+        assertEquals(true, cold.update(bpInput(t0 + gapMs, 0.0, 100.0, 5120.0, 156.0, 16103.0)))
+        // Re-anchored baseline: rollback below 16103 resets even though 16000 > old 15213
+        assertEquals(false, cold.update(bpInput(t0 + gapMs + min, 0.0, 100.0, 5120.0, 156.0, 16000.0)))
+
+        // 2. Reject when batTotalOutputEnergy grew during gap
+        val grew = BypassTracker.fromHistory(hist)
+        assertEquals(false, grew.update(bpInput(t0 + gapMs, 0.0, 100.0, 5120.0, 157.0, 16103.0)))
+
+        // 3. Reject when batTotalOutputEnergy decreased / reset to 0 after station reboot
+        val reset = BypassTracker.fromHistory(hist)
+        assertEquals(false, reset.update(bpInput(t0 + gapMs, 0.0, 100.0, 5120.0, 0.0, 16103.0)))
+
+        // 4. Reject when either batTotalOutputEnergy is null
+        val curNull = BypassTracker.fromHistory(hist)
+        assertEquals(false, curNull.update(bpInput(t0 + gapMs, 0.0, 100.0, 5120.0, null, 16103.0)))
+        val prevNull = BypassTracker.fromHistory(
+            listOf(hist.first().copy(batTotalOutputEnergy = null)),
+        )
+        assertEquals(false, prevNull.update(bpInput(t0 + gapMs, 0.0, 100.0, 5120.0, 156.0, 16103.0)))
+
+        // 5. Reject when prev SoC < 99% or cur SoC < 99%
+        val prevLowSoc = BypassTracker.fromHistory(
+            listOf(hist.first().copy(soc = 98.0, capacityWh = 5027.0, bypass = false)),
+        )
+        assertEquals(false, prevLowSoc.update(bpInput(t0 + gapMs, 0.0, 100.0, 5120.0, 156.0, 16103.0)))
+        val curLowSoc = BypassTracker.fromHistory(hist)
+        assertEquals(false, curLowSoc.update(bpInput(t0 + gapMs, 0.0, 98.0, 5120.0, 156.0, 16103.0)))
+
+        // 6. Reject when capacity dropped >= 5 Wh or backup delta < 15 Wh
+        val capDrop = BypassTracker.fromHistory(hist)
+        assertEquals(false, capDrop.update(bpInput(t0 + gapMs, 0.0, 100.0, 5115.0, 156.0, 16103.0)))
+        val smallDelta = BypassTracker.fromHistory(hist)
+        assertEquals(false, smallDelta.update(bpInput(t0 + gapMs, 0.0, 100.0, 5120.0, 156.0, 15227.0)))
+
+        // 7. Reject when recordedBypass is explicitly false in history replay
+        val explicitFalse = BypassTracker.fromHistory(hist)
+        assertEquals(
+            false,
+            explicitFalse.update(
+                BypassInput(
+                    tsMillis = t0 + gapMs,
+                    online = true,
+                    ongridW = 0.0,
+                    soc = 100.0,
+                    batCapacity = 5120.0,
+                    batTotalOutputEnergy = 156.0,
+                    backupOutputEnergy = 16103.0,
+                    recordedBypass = false,
+                ),
+            ),
+        )
+    }
+
+    @Test
+    fun bypassTrackerPartialPollAfterGapPreservesCrossGapBaseline() {
+        val t0 = 1_700_000_000_000L
+        val t1 = t0 + 30L * min
+        val hist = listOf(
+            HistorySample(
+                tsMillis = t0,
+                soc = 100.0,
+                capacityWh = 5120.0,
+                ongridW = 0.0,
+                backupOutputEnergy = 15213.0,
+                batTotalOutputEnergy = 156.0,
+                bypass = true,
+            ),
+        )
+
+        // Partial idle poll after >15m gap returns null without clearing baseline/lastValid*.
+        val t = BypassTracker.fromHistory(hist)
+        assertNull(t.update(bpInput(t1, 0.0, 100.0, null, null, null)))
+        assertFalse(t.isActive())
+        assertEquals(true, t.update(bpInput(t1 + min, 0.0, 100.0, 5120.0, 156.0, 15240.0)))
+
+        // Partial poll showing export/low SoC/explicit false still resets baseline.
+        val badPartials = listOf(
+            bpInput(t1, 200.0, 100.0, null, null, null),
+            bpInput(t1, 0.0, 98.0, null, null, null),
+            BypassInput(
+                tsMillis = t1,
+                online = true,
+                ongridW = 0.0,
+                soc = 100.0,
+                batCapacity = null,
+                batTotalOutputEnergy = null,
+                backupOutputEnergy = null,
+                recordedBypass = false,
+            ),
+        )
+        for (bad in badPartials) {
+            val tr = BypassTracker.fromHistory(hist)
+            tr.update(bad)
+            assertEquals(false, tr.update(bpInput(t1 + min, 0.0, 100.0, 5120.0, 156.0, 15240.0)))
+        }
+
+        // Partial poll showing charging must not return null (exits via normal reset + charging path).
+        val charging = BypassTracker.fromHistory(hist)
+        assertEquals(false, charging.update(bpInput(t1, -400.0, 100.0, null, null, null)))
     }
 
     @Test

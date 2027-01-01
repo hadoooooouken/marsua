@@ -35,6 +35,7 @@ class BypassTracker {
     private var active: Boolean = false
     private var wasCharging: Boolean = false
     private var lastValidTsMillis: Long? = null
+    private var lastValidSoc: Double? = null
 
     fun isActive(): Boolean = active
 
@@ -43,6 +44,7 @@ class BypassTracker {
         active = false
         wasCharging = false
         lastValidTsMillis = null
+        lastValidSoc = null
     }
 
     fun update(input: BypassInput): Boolean? {
@@ -53,12 +55,63 @@ class BypassTracker {
         val prevTs = lastValidTsMillis
         if (prevTs != null) {
             val gap = input.tsMillis - prevTs
-            if (gap < 0L || gap > BYPASS_MAX_GAP_MILLIS) {
+            if (gap < 0L) {
                 baseline = null
                 active = false
                 wasCharging = false
                 if (!hasEnergy) {
                     lastValidTsMillis = null
+                    lastValidSoc = null
+                }
+            } else if (gap > BYPASS_MAX_GAP_MILLIS) {
+                val base = baseline
+                val prevSocFull = lastValidSoc != null && lastValidSoc!! >= BYPASS_SOC_THRESHOLD
+                val curSocFull = input.soc != null && input.soc >= BYPASS_SOC_THRESHOLD
+                val curIdle = input.ongridW != null && abs(input.ongridW) <= GRID_IDLE_ABS_THRESHOLD_W
+                val crossGapBypass = hasEnergy &&
+                    input.recordedBypass != false &&
+                    prevSocFull &&
+                    curSocFull &&
+                    curIdle &&
+                    base != null &&
+                    base.batCapacity != null &&
+                    base.backupOutputEnergy != null &&
+                    base.batTotalOutputEnergy != null &&
+                    input.batTotalOutputEnergy != null &&
+                    (input.batCapacity!! - base.batCapacity!!) > -BYPASS_CAP_DROP_RESET_WH &&
+                    (input.backupOutputEnergy!! - base.backupOutputEnergy!!) >= BYPASS_ENTER_DELTA_WH &&
+                    abs(input.batTotalOutputEnergy - base.batTotalOutputEnergy!!) <= COUNTER_RESET_EPS
+
+                if (crossGapBypass) {
+                    active = true
+                    wasCharging = false
+                    baseline = BypassBaseline(
+                        backupOutputEnergy = input.backupOutputEnergy,
+                        batCapacity = input.batCapacity,
+                        batTotalOutputEnergy = input.batTotalOutputEnergy,
+                    )
+                    lastValidTsMillis = input.tsMillis
+                    lastValidSoc = input.soc
+                    return true
+                }
+
+                if (!hasEnergy) {
+                    val isCharging = input.ongridW != null && input.ongridW < GRID_IMPORT_THRESHOLD_W
+                    val isExporting = input.ongridW != null && input.ongridW > GRID_IDLE_ABS_THRESHOLD_W
+                    val isLowSoc = input.soc != null && input.soc < BYPASS_SOC_THRESHOLD
+                    if (input.recordedBypass != false && !isCharging && !isExporting && !isLowSoc) {
+                        active = false
+                        wasCharging = false
+                        return null
+                    }
+                }
+
+                baseline = null
+                active = false
+                wasCharging = false
+                if (!hasEnergy) {
+                    lastValidTsMillis = null
+                    lastValidSoc = null
                 }
             }
         }
@@ -66,6 +119,7 @@ class BypassTracker {
         if (input.ongridW != null && input.ongridW < GRID_IMPORT_THRESHOLD_W) {
             if (hasEnergy) {
                 lastValidTsMillis = input.tsMillis
+                lastValidSoc = input.soc
             }
             wasCharging = true
             active = false
@@ -87,6 +141,7 @@ class BypassTracker {
         if (input.ongridW != null && input.ongridW > GRID_IDLE_ABS_THRESHOLD_W) {
             if (hasEnergy) {
                 lastValidTsMillis = input.tsMillis
+                lastValidSoc = input.soc
             }
             wasCharging = false
             active = false
@@ -97,6 +152,7 @@ class BypassTracker {
         if (input.soc != null && input.soc < BYPASS_SOC_THRESHOLD) {
             if (hasEnergy) {
                 lastValidTsMillis = input.tsMillis
+                lastValidSoc = input.soc
             }
             wasCharging = false
             active = false
@@ -113,6 +169,7 @@ class BypassTracker {
         }
 
         lastValidTsMillis = input.tsMillis
+        lastValidSoc = input.soc
 
         val currentBase = baseline
         if (currentBase != null) {

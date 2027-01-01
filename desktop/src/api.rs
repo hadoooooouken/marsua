@@ -142,13 +142,14 @@ pub struct BypassInput {
     pub recorded_bypass: Option<bool>,
 }
 
-/// Stateful detector that infers grid bypass when `ongrid_power` stays 0 W at 100% SoC.
+/// Stateful detector that infers grid bypass when `ongrid_power` stays 0 W at >=99% SoC.
 #[derive(Debug, Clone, Default)]
 pub struct BypassTracker {
     baseline: Option<BypassBaseline>,
     active: bool,
     was_charging: bool,
     last_valid_ts: Option<DateTime<Local>>,
+    last_valid_soc: Option<f64>,
 }
 
 impl BypassTracker {
@@ -186,12 +187,87 @@ impl BypassTracker {
 
         if let Some(prev_ts) = self.last_valid_ts {
             let gap = input.ts - prev_ts;
-            if gap < ChronoDuration::zero() || gap > ChronoDuration::seconds(BYPASS_MAX_GAP_SECS) {
+            if gap < ChronoDuration::zero() {
                 self.baseline = None;
                 self.active = false;
                 self.was_charging = false;
                 if !has_energy {
                     self.last_valid_ts = None;
+                    self.last_valid_soc = None;
+                }
+            } else if gap > ChronoDuration::seconds(BYPASS_MAX_GAP_SECS) {
+                let prev_soc_full = self.last_valid_soc.is_some_and(|s| s >= BYPASS_SOC_THRESHOLD);
+                let cur_soc_full = input.soc.is_some_and(|s| s >= BYPASS_SOC_THRESHOLD);
+                let cur_idle = input
+                    .ongrid_w
+                    .is_some_and(|w| w.abs() <= GRID_IDLE_ABS_THRESHOLD_W);
+                let cross_gap_bypass = has_energy
+                    && input.recorded_bypass != Some(false)
+                    && prev_soc_full
+                    && cur_soc_full
+                    && cur_idle
+                    && self.baseline.is_some_and(|base| {
+                        let (
+                            Some(prev_cap),
+                            Some(cur_cap),
+                            Some(prev_backup),
+                            Some(cur_backup),
+                            Some(prev_bat_out),
+                            Some(cur_bat_out),
+                        ) = (
+                            base.bat_capacity,
+                            input.bat_capacity,
+                            base.backup_output_energy,
+                            input.backup_output_energy,
+                            base.bat_total_output_energy,
+                            input.bat_total_output_energy,
+                        )
+                        else {
+                            return false;
+                        };
+                        (cur_cap - prev_cap) > -BYPASS_CAP_DROP_RESET_WH
+                            && (cur_backup - prev_backup) >= BYPASS_ENTER_DELTA_WH
+                            && (cur_bat_out - prev_bat_out).abs() <= COUNTER_RESET_EPS
+                    });
+
+                if cross_gap_bypass {
+                    self.active = true;
+                    self.was_charging = false;
+                    self.baseline = Some(BypassBaseline {
+                        backup_output_energy: input.backup_output_energy,
+                        bat_capacity: input.bat_capacity,
+                        bat_total_output_energy: input.bat_total_output_energy,
+                    });
+                    self.last_valid_ts = Some(input.ts);
+                    self.last_valid_soc = input.soc;
+                    return Some(true);
+                }
+
+                if !has_energy {
+                    let is_charging = input
+                        .ongrid_w
+                        .is_some_and(|w| w < GRID_IMPORT_THRESHOLD_W);
+                    let is_exporting = input
+                        .ongrid_w
+                        .is_some_and(|w| w > GRID_IDLE_ABS_THRESHOLD_W);
+                    let is_low_soc = input.soc.is_some_and(|s| s < BYPASS_SOC_THRESHOLD);
+                    if input.recorded_bypass != Some(false)
+                        && !is_charging
+                        && !is_exporting
+                        && !is_low_soc
+                    {
+                        self.active = false;
+                        self.was_charging = false;
+                        return None;
+                    }
+                }
+
+                self.baseline = None;
+                self.active = false;
+                self.was_charging = false;
+                if !has_energy {
+                    self.last_valid_ts = None;
+                    self.last_valid_soc = None;
                 }
             }
         }
@@ -204,6 +280,7 @@ impl BypassTracker {
         {
             if has_energy {
                 self.last_valid_ts = Some(input.ts);
+                self.last_valid_soc = input.soc;
             }
             self.was_charging = true;
             self.active = false;
@@ -233,6 +310,7 @@ impl BypassTracker {
         {
             if has_energy {
                 self.last_valid_ts = Some(input.ts);
+                self.last_valid_soc = input.soc;
             }
             self.was_charging = false;
             self.active = false;
@@ -244,6 +322,7 @@ impl BypassTracker {
         if input.soc.is_some_and(|s| s < BYPASS_SOC_THRESHOLD) {
             if has_energy {
                 self.last_valid_ts = Some(input.ts);
+                self.last_valid_soc = input.soc;
             }
             self.was_charging = false;
             self.active = false;
@@ -258,6 +337,7 @@ impl BypassTracker {
         }
 
         self.last_valid_ts = Some(input.ts);
+        self.last_valid_soc = input.soc;
 
         // Check battery discharge / counter reset against baseline.
         if let Some(base) = self.baseline {
@@ -1918,18 +1998,28 @@ mod tests {
             Some(85.0),
             Some(15.0)
         )), Some(true));
-        // Long gap (>15 min) clears latch and baseline.
+        // Long gap (>15 min) with full SoC before/after, unchanged bat_total_output_energy,
+        // and +85 Wh backup energy confirms bypass immediately and re-anchors baseline.
         assert_eq!(t.update(bp_input(
             t0 + ChronoDuration::minutes(25),
             Some(0.0),
             Some(100.0),
             Some(5120.0),
             Some(85.0),
-            Some(120.0)
+            Some(100.0)
+        )), Some(true));
+        // Rollback below re-anchored 100.0 (even though 90.0 > old 15.0) resets latch.
+        assert_eq!(t.update(bp_input(
+            t0 + ChronoDuration::minutes(26),
+            Some(0.0),
+            Some(100.0),
+            Some(5120.0),
+            Some(85.0),
+            Some(90.0)
         )), Some(false));
         // Outage right after charging (SoC < 99) does NOT inherit bypass.
         assert_eq!(t.update(bp_input(
-            t0 + ChronoDuration::minutes(26),
+            t0 + ChronoDuration::minutes(27),
             Some(-397.0),
             Some(85.0),
             Some(4350.0),
@@ -1937,13 +2027,209 @@ mod tests {
             Some(125.0)
         )), Some(false));
         assert_eq!(t.update(bp_input(
-            t0 + ChronoDuration::minutes(27),
+            t0 + ChronoDuration::minutes(28),
             Some(0.0),
             Some(85.0),
             Some(4350.0),
             Some(85.0),
             Some(126.0)
         )), Some(false));
+    }
+
+    #[test]
+    fn bypass_detector_cross_gap_validation_and_cold_start() {
+        let t0 = Local::now();
+        let t1 = t0 + ChronoDuration::minutes(191); // matches 23:58:33 -> 03:09:40
+        let sample = |ts, soc, cap, bat_out, backup, bypass| HistorySample {
+            ts,
+            soc,
+            capacity_wh: cap,
+            temp_c: Some(26.0),
+            offgrid_w: Some(120.0),
+            ongrid_w: Some(0.0),
+            pv_w: Some(0.0),
+            mode: Some("Manual".into()),
+            soh: Some(99.0),
+            backup_output_energy: backup,
+            bat_total_output_energy: bat_out,
+            bypass,
+        };
+        let hist = vec![sample(t0, Some(100.0), Some(5120.0), Some(156.0), Some(15213.0), Some(true))];
+
+        // 1. Cold start from history + live poll after >15m gap confirms bypass immediately.
+        let mut cold = BypassTracker::from_history(&hist);
+        assert_eq!(
+            cold.update(bp_input(t1, Some(0.0), Some(100.0), Some(5120.0), Some(156.0), Some(16103.0))),
+            Some(true)
+        );
+        // Re-anchored baseline: rollback below 16103 resets even though 16000 > old 15213.
+        assert_eq!(
+            cold.update(bp_input(
+                t1 + ChronoDuration::minutes(1),
+                Some(0.0),
+                Some(100.0),
+                Some(5120.0),
+                Some(156.0),
+                Some(16000.0)
+            )),
+            Some(false)
+        );
+
+        // 2. Reject when bat_total_output_energy grew during gap.
+        let mut grew = BypassTracker::from_history(&hist);
+        assert_eq!(
+            grew.update(bp_input(t1, Some(0.0), Some(100.0), Some(5120.0), Some(157.0), Some(16103.0))),
+            Some(false)
+        );
+
+        // 3. Reject when bat_total_output_energy decreased / reset to 0 after station reboot.
+        let mut reset = BypassTracker::from_history(&hist);
+        assert_eq!(
+            reset.update(bp_input(t1, Some(0.0), Some(100.0), Some(5120.0), Some(0.0), Some(16103.0))),
+            Some(false)
+        );
+
+        // 4. Reject when either bat_total_output_energy is None.
+        let mut cur_none = BypassTracker::from_history(&hist);
+        assert_eq!(
+            cur_none.update(bp_input(t1, Some(0.0), Some(100.0), Some(5120.0), None, Some(16103.0))),
+            Some(false)
+        );
+        let mut prev_none = BypassTracker::from_history(&[sample(
+            t0,
+            Some(100.0),
+            Some(5120.0),
+            None,
+            Some(15213.0),
+            Some(true),
+        )]);
+        assert_eq!(
+            prev_none.update(bp_input(t1, Some(0.0), Some(100.0), Some(5120.0), Some(156.0), Some(16103.0))),
+            Some(false)
+        );
+
+        // 5. Reject when prev or cur SoC < 99%.
+        let mut prev_low_soc = BypassTracker::from_history(&[sample(
+            t0,
+            Some(98.0),
+            Some(5027.0),
+            Some(156.0),
+            Some(15213.0),
+            Some(false),
+        )]);
+        assert_eq!(
+            prev_low_soc.update(bp_input(t1, Some(0.0), Some(100.0), Some(5120.0), Some(156.0), Some(16103.0))),
+            Some(false)
+        );
+        let mut cur_low_soc = BypassTracker::from_history(&hist);
+        assert_eq!(
+            cur_low_soc.update(bp_input(t1, Some(0.0), Some(98.0), Some(5120.0), Some(156.0), Some(16103.0))),
+            Some(false)
+        );
+
+        // 6. Reject when capacity dropped >= 5 Wh or backup delta < 15 Wh.
+        let mut cap_drop = BypassTracker::from_history(&hist);
+        assert_eq!(
+            cap_drop.update(bp_input(t1, Some(0.0), Some(100.0), Some(5115.0), Some(156.0), Some(16103.0))),
+            Some(false)
+        );
+        let mut small_delta = BypassTracker::from_history(&hist);
+        assert_eq!(
+            small_delta.update(bp_input(t1, Some(0.0), Some(100.0), Some(5120.0), Some(156.0), Some(15227.0))),
+            Some(false)
+        );
+
+        // 7. Reject when recorded_bypass is explicitly false in history replay.
+        let mut explicit_false = BypassTracker::from_history(&hist);
+        assert_eq!(
+            explicit_false.update(BypassInput {
+                ts: t1,
+                online: true,
+                ongrid_w: Some(0.0),
+                soc: Some(100.0),
+                bat_capacity: Some(5120.0),
+                bat_total_output_energy: Some(156.0),
+                backup_output_energy: Some(16103.0),
+                recorded_bypass: Some(false),
+            }),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn bypass_detector_partial_poll_after_gap_preserves_cross_gap_baseline() {
+        let t0 = Local::now();
+        let t1 = t0 + ChronoDuration::minutes(30);
+        let hist = vec![HistorySample {
+            ts: t0,
+            soc: Some(100.0),
+            capacity_wh: Some(5120.0),
+            temp_c: Some(26.0),
+            offgrid_w: Some(120.0),
+            ongrid_w: Some(0.0),
+            pv_w: Some(0.0),
+            mode: Some("Manual".into()),
+            soh: Some(99.0),
+            backup_output_energy: Some(15213.0),
+            bat_total_output_energy: Some(156.0),
+            bypass: Some(true),
+        }];
+
+        // Partial idle poll after >15m gap returns None without clearing baseline/last_valid_*.
+        let mut t = BypassTracker::from_history(&hist);
+        assert_eq!(
+            t.update(bp_input(t1, Some(0.0), Some(100.0), None, None, None)),
+            None
+        );
+        assert!(!t.is_active());
+        assert_eq!(
+            t.update(bp_input(
+                t1 + ChronoDuration::minutes(1),
+                Some(0.0),
+                Some(100.0),
+                Some(5120.0),
+                Some(156.0),
+                Some(15240.0),
+            )),
+            Some(true)
+        );
+
+        // Partial poll showing export/low SoC/explicit false still resets baseline.
+        for bad_partial in [
+            bp_input(t1, Some(200.0), Some(100.0), None, None, None),
+            bp_input(t1, Some(0.0), Some(98.0), None, None, None),
+            BypassInput {
+                ts: t1,
+                online: true,
+                ongrid_w: Some(0.0),
+                soc: Some(100.0),
+                bat_capacity: None,
+                bat_total_output_energy: None,
+                backup_output_energy: None,
+                recorded_bypass: Some(false),
+            },
+        ] {
+            let mut tr = BypassTracker::from_history(&hist);
+            tr.update(bad_partial);
+            assert_eq!(
+                tr.update(bp_input(
+                    t1 + ChronoDuration::minutes(1),
+                    Some(0.0),
+                    Some(100.0),
+                    Some(5120.0),
+                    Some(156.0),
+                    Some(15240.0),
+                )),
+                Some(false)
+            );
+        }
+
+        // Partial poll showing charging must not return None (exits via normal reset + charging path).
+        let mut charging = BypassTracker::from_history(&hist);
+        assert_eq!(
+            charging.update(bp_input(t1, Some(-400.0), Some(100.0), None, None, None)),
+            Some(false)
+        );
     }
 
     #[test]
@@ -2091,7 +2377,9 @@ mod tests {
             Some(5516.0)
         )), Some(true));
 
-        // Repeated offline polls must not advance `last_valid_ts`, so >15 min offline resets bypass.
+        // Repeated offline polls must not advance `last_valid_ts`, so >15 min offline triggers the
+        // cross-gap check (which rejects `bat_total_output_energy = None` and resets bypass,
+        // whereas within 15 min an active latch with `None` would have stayed `Some(true)`).
         for min in [10, 15, 20] {
             let mut off = bp_input(
                 t0 + ChronoDuration::minutes(min),
@@ -2109,7 +2397,7 @@ mod tests {
             Some(0.0),
             Some(100.0),
             Some(5120.0),
-            Some(85.0),
+            None,
             Some(5540.0)
         )), Some(false));
     }
